@@ -1,7 +1,22 @@
-// SensorAudioLogger.cs
+// SensorAudioLogger.cs  (tap data collection version)
 // -----------------------------------------------------------------------------
-// Logs Accelerometer, Gyroscope, Magnetometer (CSV) and STEREO microphone (WAV)
-// on Android, at the highest rate the hardware allows.
+// Collects raw Accelerometer, Gyroscope, Magnetometer (CSV) and STEREO microphone
+// (WAV) data on Android, at the highest rate the hardware allows, for building a
+// phone-tap detection algorithm.
+// NO detection is done here - it only dumps raw data.
+//
+// FLOW
+//   1. User types the side (e.g. "right", "left", "top", "back") and presses START once.
+//   2. Screen shows a big countdown:  3 ... 2 ... 1 ... TAP
+//   3. The user taps the phone when TAP appears.
+//   4. Recording continues for a few seconds after TAP (editable), then that take is
+//      saved automatically as   tap_<side>_<n>.csv  (+ tap_<side>_<n>.wav)
+//      e.g. tap_right_1.csv / tap_right_1.wav, tap_right_2.csv ...
+//      (n = first free number for that side).
+//   5. The next take starts immediately (3, 2, 1, TAP, 3, 2, 1, TAP ...) and keeps
+//      looping, one file per take, until STOP is pressed.
+//      STOP while TAP is showing saves the current take; STOP during the
+//      countdown discards the unfinished take.
 //
 // SETUP
 // 1. Drop this script on any GameObject in an empty scene (UI is drawn with OnGUI,
@@ -23,14 +38,18 @@
 //  - Any other folder (e.g. /storage/emulated/0/Documents/SensorLogger):
 //      Android 11+ : app opens the "All files access" settings page (MANAGE_EXTERNAL_STORAGE)
 //      Android 10- : normal runtime WRITE_EXTERNAL_STORAGE request
-//  - Microphone: runtime RECORD_AUDIO request.
 //
 // CSV FORMAT (long format, one row per sample, all sensors share one clock)
 //   t_ns,sensor,x,y,z
 //   t_ns   = SensorEvent.timestamp (ns, SystemClock.elapsedRealtimeNanos timebase)
 //   accel  = m/s^2, gyro = rad/s, mag = microtesla
+//   marker rows (same clock) tell you where the countdown was; x = value shown:
+//        x=3, 2, 1  -> countdown numbers appeared
+//        x=0        -> "TAP" appeared on screen
+//        x=-1       -> recording ended
+//   The physical tap happens somewhere after the x=0 marker (reaction time).
 //   A row "audio_start" gives the same-clock time when the WAV recording started
-//   (x = audio sample rate, y = channels) so you can align audio and sensors.
+//   (x = audio sample rate, y = channels) so audio and sensors can be aligned.
 // -----------------------------------------------------------------------------
 
 using System;
@@ -45,21 +64,24 @@ using UnityEngine.Android;
 public class SensorAudioLogger : MonoBehaviour
 {
     // ------------------------------------------------------------ editable settings
-    string fileName = "recording";
+    string side = "right";                        // typed by the user -> tap_<side>_<n>.csv
     string folder = "";
-    string[] hzText = { "max", "max", "max" };   // accel, gyro, mag  ("max" or a number in Hz)
+    string postTapText = "2";                     // seconds to keep recording after TAP appears
+    string[] hzText = { "max", "max", "max" };    // accel, gyro, mag  ("max" or a number in Hz)
     bool[] useSensor = { true, true, true };
+    bool uncalibrated = false;                    // raw sensor variants (no bias/hard-iron compensation)
     bool useAudio = true;
-    string audioRateText = "max";                // "max" tries 192k > 96k > 48k > 44.1k
-    string audioGainText = "1";                  // digital gain applied to the WAV (raise for quiet signals)
-    bool unprocessedMic = true;                  // UNPROCESSED source: no AGC / noise suppression
-    bool uncalibrated = false;                   // raw sensor variants (no bias/hard-iron compensation)
+    string audioRateText = "max";                 // "max" tries 192k > 96k > 48k > 44.1k
+    string audioGainText = "1";                   // digital gain applied to the WAV
+    bool unprocessedMic = true;                   // UNPROCESSED source: no AGC / noise suppression
 
     // ------------------------------------------------------------ constants
-    static readonly string[] Names = { "accel", "gyro", "mag", "audio_start" };
+    static readonly string[] Names = { "accel", "gyro", "mag", "marker", "audio_start" };
+    static readonly string[] Labels = { "accel", "gyro", "mag" };
     static readonly int[] TypeCal = { 1, 4, 2 };      // ACCELEROMETER, GYROSCOPE, MAGNETIC_FIELD
     static readonly int[] TypeUncal = { 35, 16, 14 }; // *_UNCALIBRATED
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+    const float CountdownSeconds = 3f;                // 3, 2, 1 (1 s each) then TAP
 
     // ------------------------------------------------------------ runtime state
     struct Sample { public byte id; public long t; public float x, y, z; }
@@ -68,8 +90,6 @@ public class SensorAudioLogger : MonoBehaviour
     readonly ConcurrentQueue<Action> mainQueue = new ConcurrentQueue<Action>();
     readonly int[] counts = new int[4];
     readonly float[] lastVals = new float[9];
-    readonly float[] rates = new float[3];
-    readonly int[] lastCounts = new int[3];
     readonly string[] sensorInfo = { "", "", "" };
 
     AndroidJavaObject activity, sensorManager;
@@ -80,15 +100,20 @@ public class SensorAudioLogger : MonoBehaviour
     AndroidJavaObject audioRec;
     int audioSr, audioSrc;
     volatile bool audioRunning, writerRunning;
-    volatile string audioError;
+    volatile string writerError, audioError;
     long audioBytes;
     Thread audioThread, writerThread;
     float audioGain = 1f;
 
     string csvPath, wavPath;
     bool recording;
+    bool looping;                                 // keep starting new takes until STOP
+    string loopDir;
+    int savedCount;
+    float runStartT, postTapSec = 2f;
+    int stage = -1;                               // 0,1,2 = "3","2","1";  3 = "TAP"
     string status = "Idle";
-    float lastStatT;
+    string lastSaved = "";
     Vector2 scroll;
 
     // ============================================================ lifecycle
@@ -117,18 +142,20 @@ public class SensorAudioLogger : MonoBehaviour
     {
         while (mainQueue.TryDequeue(out var a)) a();
 
-        if (recording && Time.unscaledTime - lastStatT >= 1f)
+        if (!recording) return;
+
+        float el = Time.unscaledTime - runStartT;
+        int st = el < CountdownSeconds ? (int)el : 3;
+        if (st != stage)
         {
-            float dt = Time.unscaledTime - lastStatT;
-            lastStatT = Time.unscaledTime;
-            for (int i = 0; i < 3; i++)
-            {
-                int c = counts[i];
-                rates[i] = (c - lastCounts[i]) / dt;
-                lastCounts[i] = c;
-            }
-            if (audioError != null) { status = "Audio error: " + audioError; audioError = null; }
+            stage = st;
+            Mark(st < 3 ? 3 - st : 0);           // 3,2,1 -> value; TAP -> 0
         }
+
+        if (el >= CountdownSeconds + postTapSec) FinishRecording();
+
+        if (writerError != null) { status = writerError; writerError = null; }
+        if (audioError != null) { status = "Audio error: " + audioError; audioError = null; }
     }
 
     void OnDestroy() { if (recording) StopRecording(); }
@@ -143,25 +170,29 @@ public class SensorAudioLogger : MonoBehaviour
         sk.label.fontSize = sk.textField.fontSize = sk.button.fontSize = sk.toggle.fontSize = 15;
         sk.label.wordWrap = true;
 
+        if (recording) { DrawCountdown(w, h); return; }
+
         GUILayout.BeginArea(new Rect(10, 10, w - 20, h - 20));
         scroll = GUILayout.BeginScrollView(scroll);
 
-        GUI.enabled = !recording;
-        GUILayout.Label("<b>Storage</b>".Replace("<b>", "").Replace("</b>", ""));
+        GUILayout.Label("Tap data collection");
+        Field("Side", ref side);
+        GUILayout.Label("Saved as tap_" + SideTag() + "_<n>.csv   (next: " + NextFileName() + ".csv)");
+        Field("Rec. after TAP (s)", ref postTapText);
+
+        GUILayout.Space(8);
         Field("Folder", ref folder);
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("App folder (no permission)", GUILayout.Height(34))) folder = AppFolder();
         if (GUILayout.Button("Documents/SensorLogger", GUILayout.Height(34))) folder = PublicDocsFolder();
         GUILayout.EndHorizontal();
-        Field("File name", ref fileName);
-        GUILayout.Label("(existing name -> _1, _2, ...; .csv and .wav are added)");
 
         GUILayout.Space(8);
         GUILayout.Label("Sensors  (Hz: number or 'max')");
         for (int i = 0; i < 3; i++)
         {
             GUILayout.BeginHorizontal();
-            useSensor[i] = GUILayout.Toggle(useSensor[i], Names[i], GUILayout.Width(90));
+            useSensor[i] = GUILayout.Toggle(useSensor[i], Labels[i], GUILayout.Width(90));
             hzText[i] = GUILayout.TextField(hzText[i], GUILayout.MinWidth(80));
             GUILayout.EndHorizontal();
             GUILayout.Label("   " + sensorInfo[i]);
@@ -173,37 +204,53 @@ public class SensorAudioLogger : MonoBehaviour
         Field("Audio Hz", ref audioRateText);
         Field("Audio gain", ref audioGainText);
         unprocessedMic = GUILayout.Toggle(unprocessedMic, "Unprocessed mic source (no AGC/noise suppression)");
-        GUI.enabled = true;
 
         GUILayout.Space(10);
-        if (!recording)
-        {
-            if (GUILayout.Button("START", GUILayout.Height(60))) OnStartPressed();
-        }
-        else
-        {
-            if (GUILayout.Button("STOP", GUILayout.Height(60))) StopRecording();
-        }
+        if (GUILayout.Button("START (loops until STOP)", GUILayout.Height(70))) OnStartPressed();
 
         GUILayout.Space(6);
         GUILayout.Label(status);
-        if (recording)
-        {
-            for (int i = 0; i < 3; i++)
-                if (useSensor[i])
-                    GUILayout.Label($"{Names[i]}: {rates[i]:F0} Hz   n={counts[i]}   [{lastVals[i * 3]:F3}, {lastVals[i * 3 + 1]:F3}, {lastVals[i * 3 + 2]:F3}]");
-            if (useAudio)
-                GUILayout.Label($"audio: {audioSr} Hz stereo, {Interlocked.Read(ref audioBytes) / (audioSr * 4.0):F1} s");
-        }
+        if (lastSaved.Length > 0) GUILayout.Label("Last saved: " + lastSaved);
 
         GUILayout.EndScrollView();
         GUILayout.EndArea();
     }
 
+    void DrawCountdown(float w, float h)
+    {
+        bool tap = stage >= 3;
+
+        // background: dark during countdown, green on TAP
+        var prev = GUI.color;
+        GUI.color = tap ? new Color(0.1f, 0.6f, 0.2f) : new Color(0.1f, 0.1f, 0.12f);
+        GUI.DrawTexture(new Rect(0, 0, w, h), Texture2D.whiteTexture);
+        GUI.color = prev;
+
+        var big = new GUIStyle(GUI.skin.label)
+        {
+            alignment = TextAnchor.MiddleCenter,
+            fontStyle = FontStyle.Bold,
+            fontSize = (int)Mathf.Min(h * 0.30f, w * 0.30f),
+            wordWrap = false
+        };
+        big.normal.textColor = Color.white;
+
+        string text = stage < 0 ? "" : (tap ? "TAP" : (3 - stage).ToString());
+        GUI.Label(new Rect(0, h * 0.15f, w, h * 0.5f), text, big);
+
+        var small = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, wordWrap = true };
+        small.normal.textColor = Color.white;
+        GUI.Label(new Rect(10, h * 0.68f, w - 20, 60),
+            "Side: " + SideTag() + "   |   saved this session: " + savedCount +
+            (tap ? "\nrecording..." : "\nget ready"), small);
+
+        if (GUI.Button(new Rect(w * 0.2f, h - 80, w * 0.6f, 60), "STOP")) StopLoop();
+    }
+
     static void Field(string label, ref string value)
     {
         GUILayout.BeginHorizontal();
-        GUILayout.Label(label, GUILayout.Width(110));
+        GUILayout.Label(label, GUILayout.Width(130));
         value = GUILayout.TextField(value, GUILayout.MinWidth(120));
         GUILayout.EndHorizontal();
     }
@@ -217,11 +264,17 @@ public class SensorAudioLogger : MonoBehaviour
         if (dir.Length == 0) dir = AppFolder();
 
         if (!EnsureStorageAccess(dir)) return;
-
-        if (useAudio)
-            EnsurePermission(Permission.Microphone, () => BeginRecording(dir), "Microphone permission denied.");
-        else
+        Action go = () =>
+        {
+            loopDir = dir;
+            savedCount = 0;
+            looping = true;
             BeginRecording(dir);
+            if (!recording) looping = false;      // failed to start (status explains why)
+        };
+
+        if (useAudio) EnsurePermission(Permission.Microphone, go, "Microphone permission denied.");
+        else go();
     }
 
     bool EnsureStorageAccess(string dir)
@@ -271,13 +324,9 @@ public class SensorAudioLogger : MonoBehaviour
         try { Directory.CreateDirectory(dir); }
         catch (Exception e) { status = "Cannot create folder: " + e.Message; return; }
 
-        // unique file name: name, name_1, name_2 ... (checks both .csv and .wav)
-        string baseName = Sanitize(fileName), b = baseName;
-        int n = 0;
-        while (File.Exists(Path.Combine(dir, b + ".csv")) || File.Exists(Path.Combine(dir, b + ".wav")))
-            b = baseName + "_" + (++n);
-        csvPath = Path.Combine(dir, b + ".csv");
-        wavPath = Path.Combine(dir, b + ".wav");
+        string baseName = NextFileName(dir);
+        csvPath = Path.Combine(dir, baseName + ".csv");
+        wavPath = Path.Combine(dir, baseName + ".wav");
 
         // audio device first (may fail)
         audioRec = null;
@@ -286,14 +335,15 @@ public class SensorAudioLogger : MonoBehaviour
             audioRec = CreateAudioRecord(out audioSr, out audioSrc);
             if (audioRec == null) { status = "Could not open stereo microphone (AudioRecord init failed)."; return; }
         }
+        if (!float.TryParse(audioGainText, NumberStyles.Float, Inv, out audioGain) || audioGain <= 0) audioGain = 1f;
+        audioBytes = 0; audioError = null;
 
-        float.TryParse(audioGainText, NumberStyles.Float, Inv, out audioGain);
-        if (audioGain <= 0) audioGain = 1f;
+        if (!float.TryParse(postTapText, NumberStyles.Float, Inv, out postTapSec) || postTapSec < 0.5f)
+            postTapSec = 2f;
 
         for (int i = 0; i < 4; i++) counts[i] = 0;
-        for (int i = 0; i < 3; i++) { lastCounts[i] = 0; rates[i] = 0; }
         while (queue.TryDequeue(out _)) { }
-        audioBytes = 0; audioError = null;
+        writerError = null;
 
         // CSV writer thread
         writerRunning = true;
@@ -305,7 +355,7 @@ public class SensorAudioLogger : MonoBehaviour
         {
             audioRec.Call("startRecording");
             long t0 = SystemClockNs();
-            queue.Enqueue(new Sample { id = 3, t = t0, x = audioSr, y = 2, z = 0 });
+            queue.Enqueue(new Sample { id = 4, t = t0, x = audioSr, y = 2, z = 0 });
             audioRunning = true;
             audioThread = new Thread(AudioLoop) { IsBackground = true, Priority = System.Threading.ThreadPriority.Highest };
             audioThread.Start();
@@ -334,10 +384,40 @@ public class SensorAudioLogger : MonoBehaviour
         }
 
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
-        lastStatT = Time.unscaledTime;
+        runStartT = Time.unscaledTime;
+        stage = -1;                               // Update() writes the first marker ("3")
         recording = true;
+        SetImmersive(true);
         status = "Recording -> " + csvPath +
                  (useAudio ? $"\naudio {audioSr} Hz stereo, source {audioSrc}" : "") + "\nsensors:" + sensorMsg;
+    }
+
+    // Normal end: stop, write end marker, save.
+    void FinishRecording()
+    {
+        Mark(-1);
+        StopRecording();
+        lastSaved = csvPath;
+        savedCount++;
+        status = "Saved:\n" + csvPath + (useAudio ? "\n" + wavPath : "");
+
+        if (looping)
+        {
+            string saved = status;
+            BeginRecording(loopDir);              // next take, no button press needed
+            if (recording) status = saved; else looping = false;
+        }
+    }
+
+    // STOP button: ends the loop. A take already past TAP is saved, an unfinished one is discarded.
+    void StopLoop()
+    {
+        looping = false;
+        if (stage >= 3) { FinishRecording(); return; }
+        StopRecording();
+        try { if (File.Exists(csvPath)) File.Delete(csvPath); } catch { }
+        try { if (File.Exists(wavPath)) File.Delete(wavPath); } catch { }
+        status = "Stopped. " + savedCount + " take(s) saved. Unfinished take discarded.";
     }
 
     void StopRecording()
@@ -365,7 +445,45 @@ public class SensorAudioLogger : MonoBehaviour
         if (writerThread != null) { writerThread.Join(5000); writerThread = null; }
 
         Screen.sleepTimeout = SleepTimeout.SystemSetting;
-        status = "Saved:\n" + csvPath + (useAudio ? "\n" + wavPath : "");
+        SetImmersive(false);
+        stage = -1;
+    }
+
+    // ============================================================ fullscreen
+    int savedUiFlags;
+
+    // Hides status bar + navigation bar and draws under the camera notch while the countdown runs.
+    void SetImmersive(bool on)
+    {
+        if (Application.platform != RuntimePlatform.Android || activity == null) return;
+        try { Screen.fullScreen = on; } catch { }
+        activity.Call("runOnUiThread", new AndroidJavaRunnable(() =>
+        {
+            try
+            {
+                using (var window = activity.Call<AndroidJavaObject>("getWindow"))
+                using (var decor = window.Call<AndroidJavaObject>("getDecorView"))
+                {
+                    if (on)
+                    {
+                        savedUiFlags = decor.Call<int>("getSystemUiVisibility");
+                        // LAYOUT_STABLE | LAYOUT_HIDE_NAVIGATION | LAYOUT_FULLSCREEN | HIDE_NAVIGATION | FULLSCREEN | IMMERSIVE_STICKY
+                        decor.Call("setSystemUiVisibility", 0x1706);
+                        try
+                        {
+                            using (var lp = window.Call<AndroidJavaObject>("getAttributes"))
+                            {
+                                lp.Set<int>("layoutInDisplayCutoutMode", 1);   // SHORT_EDGES (API 28+)
+                                window.Call("setAttributes", lp);
+                            }
+                        }
+                        catch (Exception) { }
+                    }
+                    else decor.Call("setSystemUiVisibility", savedUiFlags);
+                }
+            }
+            catch (Exception) { }
+        }));
     }
 
     // ============================================================ sensors
@@ -397,6 +515,12 @@ public class SensorAudioLogger : MonoBehaviour
         queue.Enqueue(s);
         Interlocked.Increment(ref counts[id]);
         lastVals[id * 3] = s.x; lastVals[id * 3 + 1] = s.y; lastVals[id * 3 + 2] = s.z;
+    }
+
+    // marker row on the same clock as the sensors
+    void Mark(float value)
+    {
+        queue.Enqueue(new Sample { id = 3, t = SystemClockNs(), x = value, y = 0, z = 0 });
     }
 
     AndroidJavaObject GetSensor(int i)
@@ -450,7 +574,7 @@ public class SensorAudioLogger : MonoBehaviour
                 }
             }
         }
-        catch (Exception e) { audioError = "CSV write failed: " + e.Message; }
+        catch (Exception e) { writerError = "CSV write failed: " + e.Message; }
     }
 
     // ============================================================ audio
@@ -588,12 +712,31 @@ public class SensorAudioLogger : MonoBehaviour
             return docs.Call<string>("getAbsolutePath") + "/SensorLogger";
     }
 
-    static string Sanitize(string n)
+    // side typed by the user -> safe lowercase tag for the file name
+    string SideTag()
     {
-        n = (n ?? "").Trim();
-        foreach (char c in Path.GetInvalidFileNameChars()) n = n.Replace(c.ToString(), "");
-        if (n.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) || n.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
-            n = n.Substring(0, n.Length - 4);
-        return n.Length == 0 ? "recording" : n;
+        var sb = new StringBuilder();
+        foreach (char c in (side ?? "").Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(c)) sb.Append(c);
+            else if (c == ' ' || c == '_' || c == '-') sb.Append('_');
+        }
+        string t = sb.ToString().Trim('_');
+        return t.Length == 0 ? "unknown" : t;
+    }
+
+    // tap_<side>_<n>  with n = first number (from 1) that does not exist yet
+    string NextFileName(string dir = null)
+    {
+        if (string.IsNullOrEmpty(dir)) dir = (folder ?? "").Trim();
+        string prefix = "tap_" + SideTag() + "_";
+        int n = 1;
+        try
+        {
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                while (File.Exists(Path.Combine(dir, prefix + n + ".csv")) || File.Exists(Path.Combine(dir, prefix + n + ".wav"))) n++;
+        }
+        catch { }
+        return prefix + n;
     }
 }

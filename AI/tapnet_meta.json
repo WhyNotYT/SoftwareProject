@@ -1,0 +1,41 @@
+{
+ "classes": [
+  "none",
+  "left",
+  "right",
+  "up",
+  "down",
+  "front"
+ ],
+ "fs": 200,
+ "window": 50,
+ "hidden": 64,
+ "hid": 64,
+ "channels": [
+  "ax",
+  "ay",
+  "az",
+  "gx",
+  "gy",
+  "gz"
+ ],
+ "units": "accel g, gyro rad/s",
+ "gate_order": "r,z,n",
+ "threshold": 0.475,
+ "confirm_samples": 6,
+ "stride": 2,
+ "cooldown_samples": 50,
+ "preprocessing": "zero-order-hold onto fixed FS grid, first difference per channel, divide by scale, GRU from h=0 over last W samples (oldest first), logits from final h",
+ "array_order": [
+  "cfg",
+  "scale",
+  "Wih",
+  "Whh",
+  "bih",
+  "bhh",
+  "W1",
+  "b1",
+  "W2",
+  "b2"
+ ]
+}
