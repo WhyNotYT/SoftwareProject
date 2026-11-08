@@ -1,6 +1,7 @@
 {
  "classes": [
   "none",
+  "slide",
   "left",
   "right",
   "up",
@@ -8,9 +9,11 @@
   "front"
  ],
  "fs": 200,
- "window": 50,
- "hidden": 64,
- "hid": 64,
+ "window": 80,
+ "samples_needed": 81,
+ "h1": 256,
+ "h2": 128,
+ "mode": "both",
  "channels": [
   "ax",
   "ay",
@@ -20,22 +23,25 @@
   "gz"
  ],
  "units": "accel g, gyro rad/s",
- "gate_order": "r,z,n",
- "threshold": 0.475,
- "confirm_samples": 6,
- "stride": 2,
- "cooldown_samples": 50,
- "preprocessing": "zero-order-hold onto fixed FS grid, first difference per channel, divide by scale, GRU from h=0 over last W samples (oldest first), logits from final h",
+ "delay_ms": 60,
+ "delay_range_ms": [
+  20,
+  100
+ ],
+ "cooldown_ms": 260,
+ "model_threshold": 0.35,
+ "peak_threshold": 500,
+ "peak_floor": 300.0,
+ "dtype": "float32",
+ "preprocessing": "W+1 raw samples on a fixed grid ending at impact+delay (zero-order hold) -> d = R[1:]-R[:-1] (and, for mode both, r = R[1:]-mean(R[1:])) -> /scale -> flatten time-major -> MLP relu",
  "array_order": [
   "cfg",
   "scale",
-  "Wih",
-  "Whh",
-  "bih",
-  "bhh",
   "W1",
   "b1",
   "W2",
-  "b2"
+  "b2",
+  "W3",
+  "b3"
  ]
 }

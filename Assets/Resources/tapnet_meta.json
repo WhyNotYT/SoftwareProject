@@ -21,7 +21,7 @@
  ],
  "units": "accel g, gyro rad/s",
  "gate_order": "r,z,n",
- "threshold": 0.475,
+ "threshold": 0.3,
  "confirm_samples": 6,
  "stride": 2,
  "cooldown_samples": 50,

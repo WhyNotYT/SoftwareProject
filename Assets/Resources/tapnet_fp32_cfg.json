@@ -1,0 +1,193 @@
+{
+ "classes": [
+  "slide",
+  "left",
+  "right",
+  "up",
+  "down",
+  "front"
+ ],
+ "rates": [
+  100,
+  200,
+  400
+ ],
+ "window_s": 0.32,
+ "samples_needed": {
+  "100": 33,
+  "200": 65,
+  "400": 129
+ },
+ "internal_rate": 50,
+ "channels": [
+  "ax",
+  "ay",
+  "az",
+  "gx",
+  "gy",
+  "gz"
+ ],
+ "units": "accel g, gyro rad/s",
+ "arch": "mlp",
+ "mode": "both",
+ "trigger_delay_range_ms": [
+  20,
+  100
+ ],
+ "nominal_delay_ms": 60,
+ "preprocessing": "diff*(fs/200) | raw minus window mean | both; append constant rate channel log2(fs/100)-1; divide by scale; avg-pool by fs/internal_rate; ops",
+ "gru_gate_order": "r,z,n",
+ "arrays": [
+  {
+   "name": "scale",
+   "shape": [
+    13
+   ],
+   "dtype": "f32"
+  },
+  {
+   "name": "l1.w",
+   "shape": [
+    192,
+    208
+   ],
+   "dtype": "f32"
+  },
+  {
+   "name": "l1.b",
+   "shape": [
+    192
+   ],
+   "dtype": "f32"
+  },
+  {
+   "name": "l4.w",
+   "shape": [
+    96,
+    192
+   ],
+   "dtype": "f32"
+  },
+  {
+   "name": "l4.b",
+   "shape": [
+    96
+   ],
+   "dtype": "f32"
+  },
+  {
+   "name": "l6.w",
+   "shape": [
+    6,
+    96
+   ],
+   "dtype": "f32"
+  },
+  {
+   "name": "l6.b",
+   "shape": [
+    6
+   ],
+   "dtype": "f32"
+  }
+ ],
+ "ops": [
+  {
+   "op": "flatten",
+   "w": "",
+   "b": "",
+   "cin": 0,
+   "cout": 0,
+   "k": 0,
+   "stride": 0,
+   "nin": 0,
+   "nout": 0,
+   "H": 0,
+   "wih": "",
+   "whh": "",
+   "bih": "",
+   "bhh": ""
+  },
+  {
+   "op": "linear",
+   "w": "l1.w",
+   "b": "l1.b",
+   "cin": 0,
+   "cout": 0,
+   "k": 0,
+   "stride": 0,
+   "nin": 208,
+   "nout": 192,
+   "H": 0,
+   "wih": "",
+   "whh": "",
+   "bih": "",
+   "bhh": ""
+  },
+  {
+   "op": "relu",
+   "w": "",
+   "b": "",
+   "cin": 0,
+   "cout": 0,
+   "k": 0,
+   "stride": 0,
+   "nin": 0,
+   "nout": 0,
+   "H": 0,
+   "wih": "",
+   "whh": "",
+   "bih": "",
+   "bhh": ""
+  },
+  {
+   "op": "linear",
+   "w": "l4.w",
+   "b": "l4.b",
+   "cin": 0,
+   "cout": 0,
+   "k": 0,
+   "stride": 0,
+   "nin": 192,
+   "nout": 96,
+   "H": 0,
+   "wih": "",
+   "whh": "",
+   "bih": "",
+   "bhh": ""
+  },
+  {
+   "op": "relu",
+   "w": "",
+   "b": "",
+   "cin": 0,
+   "cout": 0,
+   "k": 0,
+   "stride": 0,
+   "nin": 0,
+   "nout": 0,
+   "H": 0,
+   "wih": "",
+   "whh": "",
+   "bih": "",
+   "bhh": ""
+  },
+  {
+   "op": "linear",
+   "w": "l6.w",
+   "b": "l6.b",
+   "cin": 0,
+   "cout": 0,
+   "k": 0,
+   "stride": 0,
+   "nin": 96,
+   "nout": 6,
+   "H": 0,
+   "wih": "",
+   "whh": "",
+   "bih": "",
+   "bhh": ""
+  }
+ ],
+ "dtype": "fp32"
+}

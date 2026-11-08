@@ -1,21 +1,33 @@
-// TapInference.cs - sensors -> fixed-rate hold-sampler -> first difference -> GRU -> confirm/cooldown decision,
-// all on a background thread. Plain C# + UnityEngine only.
+// TapInference.cs - peak-gated tap classifier (Train_v8 MLP, f32).
 //
-// Mirrors the training notebook exactly:
-//   1. fixed grid at Fs Hz; at every tick take the LATEST accel and gyro sample (zero-order hold, no interpolation)
-//   2. d[n] = x[n] - x[n-1] on all 6 channels (accel in g, gyro in rad/s)
-//   3. divide by the per-channel scale stored in tapnet.bytes
-//   4. GRU over the last W ticks (oldest first, h0 = 0), head on the final h, softmax
-//   5. the net runs on every `inferStride`-th tick. First inference above `threshold` -> keep voting for
-//      `confirmSamples` ticks -> fire the class with the largest summed probability -> `cooldownSamples` of silence
+//   sensors -> ring buffers -> PeakDetector (accel only, every sample, cheap)      threshold = peakThreshold
+//                                  |  peak found (and outside the cooldown)
+//                                  v
+//              wait until the window end (impact + ~60 ms) has arrived in BOTH sensor streams
+//                                  |
+//                                  v
+//              zero-order-hold both sensors onto a fixed Fs grid (W+1 raw samples) -> MLP (once) -> softmax
+//                                  |
+//                                  v
+//              accepted if the arg-max is a tap class (left/right/up/down/front) and prob >= threshold
 //
-// Fs, W, stride, confirm, cooldown and the default threshold are read from the header of tapnet.bytes,
-// so they cannot drift from the notebook. (Re-export the model with the v3 notebook.)
+// Two separate sensitivities:
+//   peakThreshold : the TAP DETECTOR's derivative threshold (m/s^3). Only if the accel derivative crosses it is the net
+//                   invoked at all. LOWER = lighter taps reach the net (and more non-tap triggers, which the net rejects).
+//   threshold     : the MODEL's minimum class probability to accept the result.
+// Both start from the values the notebook picked on validation data (stored in the model file); change them freely
+// (peakThreshold should stay >= the training floor shown in the status line).
+//
+// Model file: Assets/Resources/tapnet.bytes (the notebook's export; nothing else is needed - settings are in its header).
+// Little-endian, for each array an int32 element count then float32 values:
+//   cfg[10] = {4, Fs, W, DELAY_MS, COOL_MS, MODEL_THR, nClasses, PEAK_RUN, PEAK_FLOOR, MODE}, scale[C], W1[h1*(W*C)], b1, W2[h2*h1], b2, W3[nc*h2], b3
+//   MODE 0 = diff (C = 6), 1 = diff + window-demeaned raw (C = 12)
 //
 // Android 12+ caps sensors at 200 Hz unless the manifest has
-//   <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS"/>
-// The model needs native sensor rate >= 2 * Fs (see the "accel/gyro Hz" readout in the debug screen).
+//     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS"/>
+// (the recordings were ~400 Hz; the detector's derivative threshold is tuned for that rate).
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -23,34 +35,49 @@ using UnityEngine;
 
 public class TapInference : MonoBehaviour
 {
-    // MUST match tapnet_meta.json "classes"
-    public static readonly string[] Classes = { "none", "left", "right", "up", "down", "front" };
-    public static int Fs = 200, W = 80;                       // overwritten from the model header in Start()
+    // MUST match the training notebook's CLASSES. Index >= TapClass0 are real taps; none (0) and slide (1) are rejected.
+    public static readonly string[] Classes = { "none", "slide", "left", "right", "up", "down", "front" };
+    public const int TapClass0 = 2;
     public const int Ch = 6;
 
-    public volatile float threshold = 0.6f;     // min probability to start a detection (header sets the tuned value)
-    public volatile int cooldownSamples = 50;   // ticks between fires
-    public volatile int confirmSamples = 6;     // ticks of voting after the first crossing
-    public volatile int inferStride = 2;        // run the net every N-th tick (CPU vs. latency)
-    public int sensorPeriodUs = 2500;           // ask Android for 400 Hz; the model samples it at Fs
-    public string modelResource = "tapnet";     // Assets/Resources/tapnet.bytes
+    // ---- tunables ----
+    // "Fs" is only the UI tick base: 1 tick = 1/Fs s = 20 ms. TapDebugUI converts ticks -> ms with it. The model's own grid rate comes from the model file.
+    public static int Fs = 50;
+    public volatile float peakThreshold = 1000f;  // TAP DETECTOR sensitivity, m/s^3 (lower = lighter taps trigger). Overwritten from the model file at load if useModelDefaults
+    public volatile float threshold = 0.6f;       // MODEL: min softmax probability to accept a tap. Overwritten at load too
+    public volatile int cooldownSamples = 13;     // [ticks] ignore new peaks this long after the previous impact  (13 = 260 ms)
+    public volatile int confirmSamples = 3;       // [ticks] window end = impact + this; clamped to the trained 20..100 ms  (3 = 60 ms)
+    public volatile int inferStride = 1;          // [unused: the net runs once per peak; kept so older UI code compiles]
+    public bool useModelDefaults = true;          // true = take peakThreshold / threshold / delay / cooldown from the model file at start
+    public int sensorPeriodUs = 2500;             // ask Android for 400 Hz
+    public string modelName = "tapnet";           // Resources/<modelName>.bytes
 
-    public class Info                           // debug snapshot, filled by Fill()
+    public class Info                             // debug snapshot, filled by Fill()
     {
-        public float[] probs = new float[Classes.Length];
-        public float accHz, gyrHz, infMs, infHz, lagMs;
-        public int tapCount, lastClass; public float lastProb;
+        public float[] probs = new float[Classes.Length];   // net output of the LAST classified peak (zeros until the first)
+        public float accHz, gyrHz;                           // native sensor rates
+        public float infMs;                                  // window extraction + net time for one classification
+        public float infHz;                                  // classifications per second (0 while idle - that is the point)
+        public float lagMs;                                  // how far behind the sensor stream the result was produced
+        public int tapCount, lastClass; public float lastProb;   // accepted taps
+        public int peakCount, gridHz;                        // detector fires, grid rate of the model
         public string status = "";
     }
 
     // ---- shared state (guarded by `sync`) ----
-    const int BufN = 256, Mask = BufN - 1;                    // ~640 ms of history at 400 Hz
+    const int BufN = 512, Mask = BufN - 1;                    // ~1.3 s of history at 400 Hz (window + delay is ~0.5 s)
     readonly object sync = new object();
     class Buf { public long[] t = new long[BufN]; public float[] v = new float[BufN * 3]; public int head, count; public long total; }
-    readonly Buf[] bufs = { new Buf(), new Buf() };          // 0 = accel, 1 = gyro
+    readonly Buf[] bufs = { new Buf(), new Buf() };          // 0 = accel (m/s^2), 1 = gyro (rad/s)
     readonly Info info = new Info();
+    long ver;                                                 // bumped on every sample; wakes the worker
+    string sensorMsg = "", eventMsg = "", loadMsg = "";
 
-    Thread thread; volatile bool running; byte[] modelBytes;
+    TapNet net;
+    Thread thread; volatile bool running;
+    float[] R;                                                // raw window scratch (worker thread only)
+    readonly Stopwatch swInf = new Stopwatch();
+    float infEma; int infCount, taps;                         // worker thread only
     #if UNITY_ANDROID && !UNITY_EDITOR
     AndroidJavaObject sm; readonly AndroidJavaObject[] hts = new AndroidJavaObject[2], handlers = new AndroidJavaObject[2];
     readonly SensorProxy[] listeners = new SensorProxy[2];
@@ -62,38 +89,61 @@ public class TapInference : MonoBehaviour
         {
             Array.Copy(info.probs, dst.probs, info.probs.Length);
             dst.accHz = info.accHz; dst.gyrHz = info.gyrHz; dst.infMs = info.infMs; dst.infHz = info.infHz; dst.lagMs = info.lagMs;
-            dst.tapCount = info.tapCount; dst.lastClass = info.lastClass; dst.lastProb = info.lastProb; dst.status = info.status;
+            dst.tapCount = info.tapCount; dst.lastClass = info.lastClass; dst.lastProb = info.lastProb;
+            dst.peakCount = info.peakCount; dst.gridHz = info.gridHz; dst.status = info.status;
         }
     }
 
-    void SetStatus(string s) { lock (sync) info.status = s; }
-    void AppendStatus(string s) { lock (sync) info.status += (info.status.Length > 0 ? " | " : "") + s; }
+    // ---- status text (call with `sync` held) ----
+    float DelayMs() { return Mathf.Clamp(confirmSamples * 1000f / Fs, TapNet.DelayMinMs, TapNet.DelayMaxMs); }
+    void RebuildStatus()
+    {
+        var parts = new List<string>();
+        if (sensorMsg.Length > 0) parts.Add(sensorMsg);
+        if (loadMsg.Length > 0) parts.Add(loadMsg);
+        if (net != null)
+        {
+            parts.Add("MLP f32, grid " + net.Fs + " Hz, window ends " + DelayMs().ToString("F0") + " ms after impact | peaks " + info.peakCount + " -> taps " + info.tapCount);
+            if (peakThreshold < net.PeakFloor) parts.Add("note: peakThreshold " + peakThreshold.ToString("F0") + " is below the training floor " + net.PeakFloor.ToString("F0") + " (more false triggers than the net has seen)");
+        }
+        if (eventMsg.Length > 0) parts.Add(eventMsg);
+        info.status = string.Join("\n", parts.ToArray());
+    }
+    void SetSensorMsg(string s) { lock (sync) { sensorMsg = s; RebuildStatus(); } }
 
+    // ============================================================ lifecycle
     void Start()
     {
-        var ta = Resources.Load<TextAsset>(modelResource);
-        if (ta == null) { SetStatus("Missing Resources/" + modelResource + ".bytes"); return; }
-        modelBytes = ta.bytes;
-        try
+        var bin = Resources.Load<TextAsset>(modelName);
+        if (bin == null) { lock (sync) { loadMsg = "Model load failed: missing Resources/" + modelName + ".bytes"; info.status = loadMsg; } return; }
+        try { net = new TapNet(bin.bytes); }
+        catch (Exception e) { lock (sync) { loadMsg = "Model load failed: " + e.Message; info.status = loadMsg; } return; }
+        if (useModelDefaults)
         {
-            var c = TapNet.ReadHeader(modelBytes);                 // [version, Fs, W, stride, confirm, cooldown, threshold]
-            Fs = (int)c[1]; W = (int)c[2]; inferStride = Mathf.Max(1, (int)c[3]);
-            confirmSamples = (int)c[4]; cooldownSamples = (int)c[5]; threshold = c[6];
+            peakThreshold = net.PeakRun; threshold = net.Thr;
+            confirmSamples = Mathf.Max(1, Mathf.RoundToInt(net.DelayMs * Fs / 1000f)); cooldownSamples = Mathf.Max(1, Mathf.RoundToInt(net.CoolMs * Fs / 1000f));
         }
-        catch (Exception e) { SetStatus("Model header: " + e.Message); return; }
+        info.gridHz = net.Fs;
+        R = new float[(net.W + 1) * Ch];
         #if UNITY_ANDROID && !UNITY_EDITOR
-        try { StartSensors(); } catch (Exception e) { SetStatus("Sensor error: " + e.Message); return; }
+        try { StartSensors(); } catch (Exception e) { SetSensorMsg("Sensor error: " + e.Message); return; }
+        StartWorker();
+        #else
+        SetSensorMsg("Run on an Android device (raw Android sensors are used).");
+        #endif
+    }
+
+    void StartWorker()
+    {
         running = true;
         thread = new Thread(Run) { IsBackground = true, Name = "TapInference", Priority = System.Threading.ThreadPriority.AboveNormal };
         thread.Start();
-        #else
-        SetStatus("Run on an Android device (raw Android sensors are used).");
-        #endif
     }
 
     void OnDestroy()
     {
         running = false;
+        lock (sync) Monitor.PulseAll(sync);
         if (thread != null) thread.Join(300);
         #if UNITY_ANDROID && !UNITY_EDITOR
         for (int i = 0; i < 2; i++)
@@ -132,7 +182,7 @@ public class TapInference : MonoBehaviour
                 msg += (i == 0 ? " accel:" : " gyro:") + (ok ? "ok" : "FAILED");
             }
         }
-        SetStatus("sensors:" + msg);
+        SetSensorMsg("sensors:" + msg);
     }
 
     class SensorProxy : AndroidJavaProxy
@@ -177,102 +227,94 @@ public class TapInference : MonoBehaviour
         {
             b.t[b.head] = t; b.v[b.head * 3] = v[0]; b.v[b.head * 3 + 1] = v[1]; b.v[b.head * 3 + 2] = v[2];
             b.head = (b.head + 1) & Mask; if (b.count < BufN) b.count++; b.total++;
+            ver++; Monitor.Pulse(sync);                              // wake the worker (it sleeps between samples)
         }
     }
 
-    // zero-order hold: newest sample with timestamp <= g (same as np.searchsorted(t, g, "right") - 1); caller holds lock
-    static void Hold(Buf b, long g, float[] o, int off, float scale)
+    // native rate estimate from the newest samples; caller holds lock
+    static float Rate(Buf b)
     {
-        int idx = (b.head - 1) & Mask;
-        for (int k = 0; k < b.count; k++)
-        {
-            idx = (b.head - 1 - k) & Mask;
-            if (b.t[idx] <= g) break;                                // if none qualifies, idx ends on the oldest sample
-        }
-        for (int c = 0; c < 3; c++) o[off + c] = b.v[idx * 3 + c] * scale;
+        int m = Math.Min(b.count, 48); if (m < 2) return 0f;
+        long tn = b.t[(b.head - 1) & Mask], to = b.t[(b.head - m) & Mask];
+        return tn > to ? (m - 1) * 1e9f / (tn - to) : 0f;
     }
 
-    // ============================================================ inference thread
+    // Zero-order hold onto the grid  endNs - (N-1-k)/fs , k = 0..N-1  (oldest first): the newest sample with
+    // timestamp <= grid time (np.searchsorted(t, g, "right") - 1 in the notebook's make_windows). Writes R[k*Ch + off + c].
+    // Returns true if the buffer did not reach back to the first grid time. Caller holds lock.
+    static bool Extract(Buf b, long endNs, int fs, int N, float[] R, int off, float scale)
+    {
+        int idx = (b.head - 1) & Mask, pos = 0, avail = b.count; bool shortHist = false;
+        for (int k = N - 1; k >= 0; k--)
+        {
+            long g = endNs - (long)Math.Round((N - 1 - k) * 1e9 / fs);
+            while (pos < avail - 1 && b.t[idx] > g) { idx = (idx - 1) & Mask; pos++; }
+            if (b.t[idx] > g) shortHist = true;                      // ran out of history: oldest sample is held
+            int o = k * Ch + off, s = idx * 3;
+            R[o] = b.v[s] * scale; R[o + 1] = b.v[s + 1] * scale; R[o + 2] = b.v[s + 2] * scale;
+        }
+        return shortHist;
+    }
+
+    // ============================================================ worker thread
     void Run()
     {
-        int fs = Fs, w = W;
-        TapNet net;
-        try { net = new TapNet(modelBytes, Classes.Length); }
-        catch (Exception e) { SetStatus("Model load failed: " + e.Message); return; }
-        AppendStatus("GRU H=" + net.H + " hid=" + net.Hid + " W=" + w + " Fs=" + fs);
-
-        var ring = new float[w * Ch];                              // time-major: ring[slot*Ch + c], already divided by scale
-        var smp = new float[Ch]; var prev = new float[Ch]; var sum = new float[Classes.Length];
-        int head = 0, filled = 0, tick = 0, lastFireTick = -1000000, sinceInfer = 1000, taps = 0;
-        int pendEnd = 0, pendCnt = 0, infCount = 0; bool pending = false, prevInit = false;
-        long step = 1000000000L / fs, grid = 0; bool started = false;
-        long lastAcc = 0, lastGyr = 0; var clock = Stopwatch.StartNew(); long lastRateMs = 0; float infEma = 0;
-        var sw = new Stopwatch();
+        var det = new PeakDetector();                                // PeakDetection.cs (Threshold is now a public field)
+        var tmpT = new long[BufN]; var tmpV = new float[BufN * 3];
+        long seenAcc = 0, seenVer = -1, t0 = 0, t1 = 0, t2 = 0; int nHist = 0, peaks = 0;
+        bool pend = false; long pImpact = 0, pEnd = 0, pWall = 0; string pHint = null;
+        long lastImpact = long.MinValue / 4;
+        var clock = Stopwatch.StartNew(); long lastRateMs = 0, lastAcc = 0, lastGyr = 0;
 
         while (running)
         {
-            long common; bool got = false, resync = false, caught = true; float lagMs = 0;
+            int n; long newA, newG;
             lock (sync)
             {
-                if (bufs[0].count < 2 || bufs[1].count < 2) common = -1;
-                else
+                if (ver == seenVer && running) Monitor.Wait(sync, 20);
+                seenVer = ver;
+                var a = bufs[0]; n = (int)Math.Min(a.total - seenAcc, BufN);
+                for (int k = 0; k < n; k++)
                 {
-                    common = Math.Min(bufs[0].t[(bufs[0].head - 1) & Mask], bufs[1].t[(bufs[1].head - 1) & Mask]);
-                    if (!started) { grid = common; started = true; }
-                    if (common - grid > 300000000L) { grid = common - step; resync = true; }   // starved >300 ms: skip ahead
-                    long next = grid + step;
-                    if (next <= common)
-                    {
-                        Hold(bufs[0], next, smp, 0, 1f / 9.80665f);            // m/s^2 -> g (same as training)
-                        Hold(bufs[1], next, smp, 3, 1f);                       // rad/s
-                        grid = next; got = true; lagMs = (common - grid) / 1e6f;
-                        caught = grid + step > common;                         // no further tick is waiting
-                    }
+                    int i = (a.head - n + k) & Mask;
+                    tmpT[k] = a.t[i]; tmpV[k * 3] = a.v[i * 3]; tmpV[k * 3 + 1] = a.v[i * 3 + 1]; tmpV[k * 3 + 2] = a.v[i * 3 + 2];
                 }
+                seenAcc = a.total;
+                newA = a.count > 0 ? a.t[(a.head - 1) & Mask] : long.MinValue;
+                var g = bufs[1]; newG = g.count > 0 ? g.t[(g.head - 1) & Mask] : long.MinValue;
             }
-            if (resync) { filled = 0; prevInit = false; pending = false; }     // a gap would corrupt the first difference
-            if (!got) { Thread.Sleep(1); continue; }
 
-            // first difference: d[n] = x[n] - x[n-1]; the very first sample only seeds `prev` (training never uses d[0])
-            if (!prevInit) { Array.Copy(smp, prev, Ch); prevInit = true; continue; }
-            for (int c = 0; c < Ch; c++) { float cur = smp[c]; ring[head * Ch + c] = (cur - prev[c]) / net.Scale[c]; prev[c] = cur; }
-            head = (head + 1) % w; if (filled < w) filled++; tick++; sinceInfer++;
-
-            // Run the net only when this tick is the newest available one. If a burst of sensor events left several
-            // ticks queued, they are just ingested (cheap) and the net runs on the last one, so inference time can
-            // never make the sampler fall behind.
-            int stride = Math.Max(1, inferStride);
-            if (filled >= w && caught && sinceInfer >= stride)
+            // ---- 1) peak detection on every new accel sample (m/s^2, the unit the detector threshold is in)
+            det.Threshold = peakThreshold;                           // live-adjustable detector sensitivity
+            for (int k = 0; k < n; k++)
             {
-                sinceInfer = 0; infCount++;
-                sw.Restart(); var p = net.Forward(ring, head, w); sw.Stop();   // oldest sample is at slot `head`
-                infEma = infEma * 0.95f + (float)sw.Elapsed.TotalMilliseconds * 0.05f;
-
-                int best = 0; for (int i = 1; i < p.Length; i++) if (p[i] > p[best]) best = i;
-                bool fire = false;
-                if (pending)
-                {
-                    for (int i = 1; i < p.Length; i++) sum[i] += p[i]; pendCnt++;
-                    if (tick + stride > pendEnd) { pending = false; fire = true; }  // no later inference fits in the vote window
-                }
-                else if (best != 0 && p[best] > threshold && tick - lastFireTick >= cooldownSamples)
-                {
-                    for (int i = 1; i < p.Length; i++) sum[i] = p[i];
-                    pendCnt = 1; pendEnd = tick + Math.Max(0, confirmSamples);
-                    if (tick + stride > pendEnd) fire = true; else pending = true;
-                }
-
-                int fc = 0; float fp = 0;
-                if (fire)
-                {
-                    fc = 1; for (int i = 2; i < sum.Length; i++) if (sum[i] > sum[fc]) fc = i;
-                    fp = sum[fc] / pendCnt; lastFireTick = tick; taps++;
-                }
-
+                long ts = tmpT[k]; t2 = t1; t1 = t0; t0 = ts; if (nHist < 3) nHist++;
+                string lbl = det.ProcessDataPoint(new SensorDataPoint(ts, tmpV[k * 3], tmpV[k * 3 + 1], tmpV[k * 3 + 2]));
+                if (lbl == null) continue;
+                peaks++;
+                // the detector decides on the CENTRE of its 5-sample history, i.e. the sample two back = the impact
+                long impact = nHist >= 3 ? t2 : ts;
+                long cdNs = (long)cooldownSamples * 1000000000L / Fs;
+                bool take = !pend && impact - lastImpact >= cdNs;
                 lock (sync)
                 {
-                    Array.Copy(p, info.probs, p.Length); info.infMs = infEma; info.lagMs = lagMs;
-                    if (fire) { info.tapCount = taps; info.lastClass = fc; info.lastProb = fp; }
+                    info.peakCount = peaks;
+                    if (!take) { eventMsg = "peak '" + lbl + "' ignored (" + (pend ? "window pending" : "cooldown") + ")"; RebuildStatus(); }
+                }
+                if (!take) continue;
+                pend = true; pImpact = impact; pHint = lbl; pWall = clock.ElapsedMilliseconds;
+                pEnd = impact + (long)(DelayMs() * 1e6f); lastImpact = impact;
+            }
+
+            // ---- 2) once the window end has arrived in both streams, classify (the only place the net runs)
+            if (pend)
+            {
+                long common = Math.Min(newA, newG);
+                if (common >= pEnd) { Resolve(pImpact, pEnd, pHint, common); pend = false; }
+                else if (clock.ElapsedMilliseconds - pWall > 600)
+                {
+                    lock (sync) { eventMsg = "peak dropped: sensor stream stalled"; RebuildStatus(); }
+                    pend = false;
                 }
             }
 
@@ -290,100 +332,115 @@ public class TapInference : MonoBehaviour
             }
         }
     }
+
+    void Resolve(long impactNs, long endNs, string hint, long commonNs)
+    {
+        int fs = net.Fs, N = net.W + 1; bool shortHist; float ra, rg;
+        swInf.Restart();
+        lock (sync)
+        {
+            ra = Rate(bufs[0]); rg = Rate(bufs[1]);
+            bool s0 = Extract(bufs[0], endNs, fs, N, R, 0, 1f / 9.80665f);     // m/s^2 -> g (same as training)
+            bool s1 = Extract(bufs[1], endNs, fs, N, R, 3, 1f);                // rad/s
+            shortHist = s0 || s1;
+        }
+        float[] p = net.Forward(R);
+        swInf.Stop();
+        float ms = (float)swInf.Elapsed.TotalMilliseconds;
+        infEma = infEma == 0f ? ms : infEma * 0.8f + ms * 0.2f; infCount++;
+
+        int best = 0; for (int i = 1; i < p.Length; i++) if (p[i] > p[best]) best = i;
+        float thr = threshold;
+        bool isTap = best >= TapClass0;
+        bool accepted = isTap && p[best] >= thr;
+        string verdict = accepted ? "ACCEPTED" : !isTap ? "rejected (" + Classes[best] + ")" : "rejected (< model threshold " + thr.ToString("F2") + ")";
+        string text = "last peak: detector=" + hint + " net=" + Classes[best] + " " + (p[best] * 100f).ToString("F0") + "% " + verdict +
+                      (shortHist ? " [short history]" : "") + (Math.Min(ra, rg) < 2f * net.Fs * 0.95f ? " [sensor rate low: " + Math.Min(ra, rg).ToString("F0") + " Hz]" : "");
+        lock (sync)
+        {
+            Array.Copy(p, info.probs, p.Length);
+            info.infMs = infEma; info.lagMs = (commonNs - endNs) / 1e6f + ms; info.gridHz = fs;
+            if (accepted) { taps++; info.tapCount = taps; info.lastClass = best; info.lastProb = p[best]; }
+            eventMsg = text; RebuildStatus();
+        }
+    }
 }
 
-// GRU classifier, mirror of the notebook's TapGRU (dropout does not exist at inference).
-// File: [int n][n floats] x (header, scale, W_ih, W_hh, b_ih, b_hh, W1, b1, W2, b2)
-//   header = [2 (version), Fs, W, stride, confirm, cooldown, threshold]
-//   H and hid are derived from the tensor sizes.
-// Gate order is PyTorch's r, z, n:
-//   r = s(Wir x + bir + Whr h + bhr)    z = s(Wiz x + biz + Whz h + bhz)
-//   n = tanh(Win x + bin + r * (Whn h + bhn))     h = (1 - z) * n + z * h
+// ================================================================ model
+// Mirror of the notebook's TapMLP / np_forward:
+//   R: (N = W+1) raw samples x 6 (accel g, gyro rad/s), oldest first
+//   d[t] = R[t+1] - R[t]            r[t] = R[t+1] - mean(R[1..W])           MODE 0: x = d,  MODE 1: x = [d, r]
+//   x = x / scale, flattened time-major;  x = relu(W1 x + b1);  x = relu(W2 x + b2);  logits = W3 x + b3;  softmax
 sealed class TapNet
 {
-    const int Ch = TapInference.Ch;
-    public readonly int H, Hid, NCls;
-    public readonly float[] Scale;
-    readonly float[] wih, whh, bih, bhh, w1, b1, w2, b2;
-    readonly float[] h, gi, gh, hid, logits;
+    public const float DelayMinMs = 20f, DelayMaxMs = 100f;     // the delay range the net was trained on
+    public readonly int Fs, W, NCls, H1, H2, Mode, C; public readonly float DelayMs, CoolMs, Thr, PeakRun, PeakFloor;
+    readonly float[] scale, w1, b1, w2, b2, w3, b3, x, a1, a2, probs, mean;
 
-    public static float[] ReadHeader(byte[] data)
+    public TapNet(byte[] data)
     {
+        var arrs = new List<float[]>();
         using (var r = new BinaryReader(new MemoryStream(data)))
         {
-            var c = Rd(r, -1);
-            if (c.Length != 7 || c[0] != 2f) throw new Exception("old tapnet.bytes format; re-export with the v3 notebook");
-            return c;
+            while (r.BaseStream.Position < r.BaseStream.Length)
+            {
+                int n = r.ReadInt32(); if (n < 0 || n > 10000000) throw new Exception("bad array size " + n);
+                var raw = r.ReadBytes(n * 4); if (raw.Length != n * 4) throw new Exception("file truncated");
+                var a = new float[n]; Buffer.BlockCopy(raw, 0, a, 0, raw.Length); arrs.Add(a);
+            }
         }
+        if (arrs.Count != 8) throw new Exception("expected 8 arrays (cfg, scale, W1, b1, W2, b2, W3, b3), got " + arrs.Count + " - export from Train_v8?");
+        var cfg = arrs[0];
+        if (cfg.Length < 10 || (int)cfg[0] != 4) throw new Exception("not a v8 gated MLP model (cfg[0] must be 4)");
+        Fs = (int)cfg[1]; W = (int)cfg[2]; DelayMs = cfg[3]; CoolMs = cfg[4]; Thr = cfg[5]; NCls = (int)cfg[6]; PeakRun = cfg[7]; PeakFloor = cfg[8]; Mode = (int)cfg[9];
+        if (NCls != TapInference.Classes.Length) throw new Exception("model has " + NCls + " classes, TapInference.Classes has " + TapInference.Classes.Length);
+        if (Mode != 0 && Mode != 1) throw new Exception("unknown mode " + Mode);
+        C = Mode == 0 ? 6 : 12;
+        scale = arrs[1]; w1 = arrs[2]; b1 = arrs[3]; w2 = arrs[4]; b2 = arrs[5]; w3 = arrs[6]; b3 = arrs[7];
+        H1 = b1.Length; H2 = b2.Length; int nin = W * C;
+        if (scale.Length != C) throw new Exception("scale must have " + C + " entries");
+        if (w1.Length != H1 * nin) throw new Exception("W1 size " + w1.Length + " != " + H1 + " x " + nin + " (window / mode mismatch)");
+        if (w2.Length != H2 * H1) throw new Exception("W2 size mismatch");
+        if (b3.Length != NCls || w3.Length != NCls * H2) throw new Exception("W3/b3 size mismatch");
+        x = new float[nin]; a1 = new float[H1]; a2 = new float[H2]; probs = new float[NCls]; mean = new float[6];
     }
 
-    public TapNet(byte[] data, int nCls)
+    // R: (W+1) x 6 raw samples (row-major, oldest first). Returns softmax probabilities (internal buffer, valid until the next call).
+    public float[] Forward(float[] R)
     {
-        using (var r = new BinaryReader(new MemoryStream(data)))
-        {
-            Rd(r, 7);                                                // header, already applied
-            Scale = Rd(r, Ch);
-            wih = Rd(r, -1); whh = Rd(r, -1); bih = Rd(r, -1); bhh = Rd(r, -1);
-            w1 = Rd(r, -1); b1 = Rd(r, -1); w2 = Rd(r, -1); b2 = Rd(r, -1);
-        }
-        H = bih.Length / 3; Hid = b1.Length; NCls = b2.Length;
-        if (bih.Length != 3 * H || bhh.Length != 3 * H || wih.Length != 3 * H * Ch || whh.Length != 3 * H * H ||
-            w1.Length != Hid * H || w2.Length != NCls * Hid)
-            throw new Exception("tensor sizes inconsistent (wrong file or Ch?)");
-        if (NCls != nCls) throw new Exception("model has " + NCls + " classes, TapInference.Classes has " + nCls);
-        h = new float[H]; gi = new float[3 * H]; gh = new float[3 * H]; hid = new float[Hid]; logits = new float[NCls];
-    }
-
-    static float[] Rd(BinaryReader r, int expect)
-    {
-        int n = r.ReadInt32();
-        if (expect >= 0 && n != expect) throw new Exception("size mismatch " + n + " vs " + expect + " (model/config differ?)");
-        var a = new float[n]; var bytes = r.ReadBytes(n * 4); Buffer.BlockCopy(bytes, 0, a, 0, bytes.Length); return a;
-    }
-
-    static float Sig(float x) { return 1f / (1f + (float)Math.Exp(-x)); }
-
-    // ring: time-major [slot*Ch + c], values already first-differenced and divided by Scale. Oldest sample at slot `head`.
-    public float[] Forward(float[] ring, int head, int W)
-    {
-        Array.Clear(h, 0, H);
-        int H3 = 3 * H;
+        int nin = x.Length;
+        for (int c = 0; c < 6; c++) { float s = 0f; for (int t = 1; t <= W; t++) s += R[t * 6 + c]; mean[c] = s / W; }
         for (int t = 0; t < W; t++)
         {
-            int xb = ((head + t) % W) * Ch;
-            for (int r = 0; r < H3; r++)
+            int row = (t + 1) * 6, xo = t * C;
+            for (int c = 0; c < 6; c++)
             {
-                float a = bih[r]; int wb = r * Ch;
-                for (int c = 0; c < Ch; c++) a += wih[wb + c] * ring[xb + c];
-                gi[r] = a;
-                float g = bhh[r]; wb = r * H;
-                for (int j = 0; j < H; j++) g += whh[wb + j] * h[j];
-                gh[r] = g;
-            }
-            for (int j = 0; j < H; j++)
-            {
-                float rg = Sig(gi[j] + gh[j]), zg = Sig(gi[H + j] + gh[H + j]);
-                float ng = (float)Math.Tanh(gi[2 * H + j] + rg * gh[2 * H + j]);
-                h[j] = (1f - zg) * ng + zg * h[j];
+                x[xo + c] = (R[row + c] - R[row - 6 + c]) / scale[c];
+                if (Mode == 1) x[xo + 6 + c] = (R[row + c] - mean[c]) / scale[6 + c];
             }
         }
-
-        for (int o = 0; o < Hid; o++)
+        for (int o = 0; o < H1; o++)
         {
-            float s = b1[o]; int wb = o * H;
-            for (int j = 0; j < H; j++) s += w1[wb + j] * h[j];
-            hid[o] = s > 0f ? s : 0f;
+            float s = b1[o]; int wb = o * nin;
+            for (int i = 0; i < nin; i++) s += w1[wb + i] * x[i];
+            a1[o] = s > 0f ? s : 0f;
+        }
+        for (int o = 0; o < H2; o++)
+        {
+            float s = b2[o]; int wb = o * H1;
+            for (int i = 0; i < H1; i++) s += w2[wb + i] * a1[i];
+            a2[o] = s > 0f ? s : 0f;
         }
         float max = float.MinValue;
         for (int o = 0; o < NCls; o++)
         {
-            float s = b2[o]; int wb = o * Hid;
-            for (int j = 0; j < Hid; j++) s += w2[wb + j] * hid[j];
-            logits[o] = s; if (s > max) max = s;
+            float s = b3[o]; int wb = o * H2;
+            for (int i = 0; i < H2; i++) s += w3[wb + i] * a2[i];
+            probs[o] = s; if (s > max) max = s;
         }
-        float sum = 0;
-        for (int i = 0; i < NCls; i++) { logits[i] = (float)Math.Exp(logits[i] - max); sum += logits[i]; }
-        for (int i = 0; i < NCls; i++) logits[i] /= sum;
-        return logits;
+        float sum = 0f;
+        for (int o = 0; o < NCls; o++) { probs[o] = (float)Math.Exp(probs[o] - max); sum += probs[o]; }
+        for (int o = 0; o < NCls; o++) probs[o] /= sum;
+        return probs;
     }
 }

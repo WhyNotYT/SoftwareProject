@@ -128,7 +128,8 @@ GameObject:
   serializedVersion: 6
   m_Component:
   - component: {fileID: 1993547618}
-  - component: {fileID: 1993547619}
+  - component: {fileID: 1993547620}
+  - component: {fileID: 1993547621}
   m_Layer: 0
   m_Name: Logger
   m_TagString: Untagged
@@ -151,7 +152,7 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
---- !u!114 &1993547619
+--- !u!114 &1993547620
 MonoBehaviour:
   m_ObjectHideFlags: 0
   m_CorrespondingSourceObject: {fileID: 0}
@@ -160,7 +161,26 @@ MonoBehaviour:
   m_GameObject: {fileID: 1993547616}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 34d2688c04cb287c0ab89cb50321c9d6, type: 3}
+  m_Script: {fileID: 11500000, guid: 5f6c98498980b3644bb1cb1516e8c3cd, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::TapInference
+  sensitivity: 0.6
+  cooldownSamples: 13
+  confirmSamples: 3
+  inferStride: 1
+  acceptSlide: 0
+  sensorPeriodUs: 2500
+  modelName: tapnet
+--- !u!114 &1993547621
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1993547616}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: e3a0f0119373280cd97a0089f6c93f4d, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::TapDebugUI
 --- !u!1660057539 &9223372036854775807

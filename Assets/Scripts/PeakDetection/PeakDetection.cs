@@ -3,7 +3,9 @@ using System.Collections.Generic;
 
 public class PeakDetector
 {
-    private const double THRESHOLD = 1000.0;
+    // Detector sensitivity: derivative threshold in m/s^3. LOWER = lighter taps trigger. TapInference sets this from its
+    // `peakThreshold` variable before every sample (default 1000 = the old constant).
+    public double Threshold = 1000.0;
     private const int COOLDOWN_SAMPLES = 10;
     private const int HISTORY_SIZE = 5;
 
@@ -102,9 +104,9 @@ public class PeakDetector
 
         // Check whether any axis exceeds the threshold
         bool thresholdExceeded =
-            Math.Abs(center.X) > THRESHOLD ||
-            Math.Abs(center.Y) > THRESHOLD ||
-            Math.Abs(center.Z) > THRESHOLD;
+            Math.Abs(center.X) > Threshold ||
+            Math.Abs(center.Y) > Threshold ||
+            Math.Abs(center.Z) > Threshold;
 
         if (!thresholdExceeded)
             return null;
