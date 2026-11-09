@@ -164,11 +164,14 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 5f6c98498980b3644bb1cb1516e8c3cd, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::TapInference
-  sensitivity: 0.6
+  peakThreshold: 350
+  threshold: 0.8
   cooldownSamples: 13
   confirmSamples: 3
   inferStride: 1
-  acceptSlide: 0
+  useModelDefaults: 1
+  useModelPeakThreshold: 0
+  useModelThreshold: 0
   sensorPeriodUs: 2500
   modelName: tapnet
 --- !u!114 &1993547621

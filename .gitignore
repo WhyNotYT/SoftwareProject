@@ -106,3 +106,16 @@ InitTestScene*.unity*
 /[Aa]ssets/[Ss]ceneDependencyCache*
 
 AI/.venv
+
+# TapNet v9 training artifacts (the exported model lives in Assets/Resources)
+AI/.dotnet_home/
+AI/.nuget/
+AI/__pycache__/
+AI/**/__pycache__/
+AI/cache_v9/
+AI/checkpoints/
+AI/export/
+AI/logs/
+AI/csharp_test/bin/
+AI/csharp_test/obj/
+cpu_fallback/

@@ -15,8 +15,8 @@ public class TapDebugUI : MonoBehaviour
     TapInference inf; readonly TapInference.Info d = new TapInference.Info();
     readonly List<string> log = new List<string>();
     int seenTaps; float flashT = -10f; string flashText = "";
-    static readonly Color[] Cols = { Color.gray, new Color(.3f,.7f,1), new Color(1,.6f,.2f), new Color(.5f,1,.5f),
-        new Color(1,.4f,.6f), new Color(.8f,.5f,1), new Color(1,.9f,.3f) };                                  // one per TapInference.Classes entry
+    static readonly Color[] Cols = { new Color(.3f,.7f,1), new Color(1,.6f,.2f), new Color(.5f,1,.5f),
+        new Color(1,.4f,.6f), new Color(.8f,.5f,1) };                                                                        // one per TapInference.Classes entry
 
     static float MsPerTick { get { return 1000f / TapInference.Fs; } }
 
@@ -93,11 +93,11 @@ public class TapDebugUI : MonoBehaviour
         // ---- sliders (label + slider pairs, 4.6u pitch)
         y += u * .4f;
         GUI.Label(new Rect(pad, y, colW, u * 2f), $"model threshold {inf.threshold:F2}  (min class probability)", txt);
-        inf.threshold = GUI.HorizontalSlider(new Rect(pad, y + u * 2f, colW, u * 2.5f), inf.threshold, 0.2f, 0.99f); y += u * 4.6f;
+        inf.threshold = GUI.HorizontalSlider(new Rect(pad, y + u * 2f, colW, u * 2.5f), inf.threshold, 0.05f, 0.99f); y += u * 4.6f;
         GUI.Label(new Rect(pad, y, colW, u * 2f), $"cooldown {inf.cooldownSamples * MsPerTick:F0} ms", txt);
         inf.cooldownSamples = (int)GUI.HorizontalSlider(new Rect(pad, y + u * 2f, colW, u * 2.5f), inf.cooldownSamples, 10, 120); y += u * 4.6f;
-        GUI.Label(new Rect(pad, y, colW, u * 2f), $"confirm {inf.confirmSamples * MsPerTick:F0} ms", txt);
-        inf.confirmSamples = (int)GUI.HorizontalSlider(new Rect(pad, y + u * 2f, colW, u * 2.5f), inf.confirmSamples, 0, 20); y += u * 4.6f;
+        GUI.Label(new Rect(pad, y, colW, u * 2f), $"window end: impact + {inf.confirmSamples * MsPerTick:F0} ms", txt);
+        inf.confirmSamples = (int)GUI.HorizontalSlider(new Rect(pad, y + u * 2f, colW, u * 2.5f), inf.confirmSamples, 1, 5); y += u * 4.6f;
         GUI.Label(new Rect(pad, y, colW, u * 2f), $"tap detector threshold {inf.peakThreshold:F0}  (lower = lighter taps trigger)", txt);
         float lv = GUI.HorizontalSlider(new Rect(pad, y + u * 2f, colW, u * 2.5f), Mathf.Log(inf.peakThreshold), Mathf.Log(100f), Mathf.Log(5000f));   // log scale
         if (Mathf.Abs(lv - Mathf.Log(inf.peakThreshold)) > 1e-4f) inf.peakThreshold = Mathf.Exp(lv);
@@ -105,7 +105,7 @@ public class TapDebugUI : MonoBehaviour
         // ---- right column: debug text + tap log (stops above the bottom label)
         float x = Screen.width / 2f + pad / 2f; y = top;
         string s = $"taps: {d.tapCount}\n" +
-                   $"accel {d.accHz:F0} Hz   gyro {d.gyrHz:F0} Hz   (need >= {2 * TapInference.Fs})\n" +
+                   $"accel {d.accHz:F0} Hz   gyro {d.gyrHz:F0} Hz   (need ~400 Hz)\n" +
                    $"model {d.infMs:F2} ms / classification, {d.infHz:F1} per s\n" +
                    $"sampler lag {d.lagMs:F1} ms\n" +
                    $"fps {1f / Mathf.Max(Time.unscaledDeltaTime, 1e-4f):F0}\n" +
