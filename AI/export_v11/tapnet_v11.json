@@ -1,0 +1,113 @@
+{
+ "version": 11,
+ "task": "taps_imu",
+ "classes": [
+  "none",
+  "left",
+  "right",
+  "up",
+  "down",
+  "front"
+ ],
+ "config": {
+  "use_mlp": true,
+  "h_gru": 48,
+  "h_mlp": 64,
+  "h_head": 128,
+  "attn": 16,
+  "pool": 2,
+  "drop": 0.3,
+  "drop_head": 0.2
+ },
+ "window": {
+  "fs": 400,
+  "pre_ms": 50.0,
+  "post_ms": 50.0,
+  "samples": 41,
+  "grid_samples_per_s": 400
+ },
+ "preprocessing": "raw 41x6 window (accel g, gyro rad/s) -> d, r=window-mean -> /scale -> BiGRU+attention || avg-pool+MLP -> LayerNorm -> head -> softmax",
+ "params": 56551,
+ "macs": 789248,
+ "accept_from": 1,
+ "metrics": {
+  "test": {
+   "accuracy": 0.9378698224852071,
+   "macro_f1": 0.9380904306542607,
+   "balanced_accuracy": 0.9389351885820812,
+   "tap_accuracy": 0.9363957597173145,
+   "reject_accuracy": 0.9454545454545454,
+   "recall": [
+    0.9454545454545454,
+    0.9814814814814815,
+    0.9322033898305084,
+    0.9636363636363636,
+    0.9464285714285714,
+    0.864406779661017
+   ],
+   "precision": [
+    0.8666666666666667,
+    0.9137931034482759,
+    0.9821428571428571,
+    0.9814814814814815,
+    0.9298245614035088,
+    0.9622641509433962
+   ]
+  },
+  "none_breakdown": {
+   "silence": 0.9696969696969697,
+   "reject": 0.9090909090909091
+  },
+  "operating": [
+   {
+    "threshold": 0.2,
+    "tap_hit": 0.9363957597173145,
+    "none_false_accept": 0.05454545454545454
+   },
+   {
+    "threshold": 0.3,
+    "tap_hit": 0.9363957597173145,
+    "none_false_accept": 0.05454545454545454
+   },
+   {
+    "threshold": 0.4,
+    "tap_hit": 0.9328621908127208,
+    "none_false_accept": 0.03636363636363636
+   },
+   {
+    "threshold": 0.5,
+    "tap_hit": 0.9222614840989399,
+    "none_false_accept": 0.01818181818181818
+   },
+   {
+    "threshold": 0.6,
+    "tap_hit": 0.9081272084805654,
+    "none_false_accept": 0.01818181818181818
+   },
+   {
+    "threshold": 0.7,
+    "tap_hit": 0.901060070671378,
+    "none_false_accept": 0.0
+   },
+   {
+    "threshold": 0.8,
+    "tap_hit": 0.8833922261484098,
+    "none_false_accept": 0.0
+   },
+   {
+    "threshold": 0.9,
+    "tap_hit": 0.8480565371024735,
+    "none_false_accept": 0.0
+   }
+  ],
+  "cv": null,
+  "cv_name": "v11-mlp64"
+ },
+ "training": {
+  "dev_windows": 1942,
+  "test_windows": 338,
+  "epochs": 28,
+  "seed": 69
+ },
+ "parity_max_abs": 3.2335519790649414e-06
+}

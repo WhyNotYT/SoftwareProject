@@ -216,3 +216,57 @@ def export_bytes(arrays: dict, meta: dict, out_path: str, peak_run: float = 300.
                                classes=meta["classes"], fs=win["fs"],
                                window=W, samples_needed=W + 1), handle, indent=1)
     return info
+
+
+# ------------------------------------------------------------------ Unity export
+UNITY_VERSION = 11
+ARRAY_ORDER = ["cfg", "scale_d", "scale_r",
+               "gru_wih_f", "gru_whh_f", "gru_bih_f", "gru_bhh_f",
+               "gru_wih_b", "gru_whh_b", "gru_bih_b", "gru_bhh_b",
+               "attn_w", "attn_b", "attn_v", "attn_bv",
+               "mlp_w1", "mlp_b1",
+               "ln_w", "ln_b", "head_w1", "head_b1", "head_w2", "head_b2"]
+
+
+def _f32(a):
+    return np.ascontiguousarray(a, dtype=np.float32)
+
+
+def export_bytes(arrays: dict, meta: dict, out_path: str, peak_run: float = 300.0,
+                 peak_floor: float = 40.0, model_thr: float = 0.30,
+                 delay_ms: float = 60.0, cooldown_ms: int = 250) -> dict:
+    """Write the Unity .bytes model: per array an int32 count then float32 data.
+
+    cfg[18] = {11, Fs, W, DELAY_MS, COOL_MS, MODEL_THR, nClasses, PEAK_RUN, PEAK_FLOOR,
+               USE_RAW, BIDIR, POOL, H_GRU, H_MLP, H_HEAD, ATTN, USE_GRU, USE_MLP}
+    W is the prepped frame count (40); the raw window is W+1 = 41 samples.
+    """
+    import struct
+    cfg = meta["config"]
+    classes = meta["classes"]
+    W = D.GRID_N - 1
+    cfg_f = np.array([UNITY_VERSION, D.FS, W, delay_ms, cooldown_ms, model_thr, len(classes),
+                      peak_run, peak_floor, 1, 1, cfg["pool"], cfg["h_gru"], cfg["h_mlp"],
+                      cfg["h_head"], cfg["attn"], 1, int(cfg["use_mlp"])], np.float32)
+    data = {"cfg": cfg_f}
+    data.update(arrays)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as handle:
+        for key in ARRAY_ORDER:
+            if key not in data:
+                continue
+            a = _f32(data[key])
+            handle.write(struct.pack("<i", a.size))
+            handle.write(a.tobytes())
+    return dict(path=out_path, size=os.path.getsize(out_path),
+                arrays={k: int(_f32(v).size) for k, v in data.items()})
+
+
+def export_unity(export_dir: str, out_path: str, peak_run: float = 300.0,
+                 peak_floor: float = 40.0, model_thr: float = 0.30,
+                 delay_ms: float = 60.0, cooldown_ms: int = 250) -> dict:
+    """Load the npz+json written by save() and produce the Unity .bytes file."""
+    arrays, meta = load(os.path.join(export_dir, "tapnet_v11.npz"),
+                        os.path.join(export_dir, "tapnet_v11.json"))
+    return export_bytes(arrays, meta, out_path, peak_run, peak_floor, model_thr,
+                        delay_ms, cooldown_ms)

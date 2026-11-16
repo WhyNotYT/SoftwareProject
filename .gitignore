@@ -114,7 +114,6 @@ AI/__pycache__/
 AI/**/__pycache__/
 AI/cache_v9/
 AI/checkpoints/
-AI/export/
 AI/logs/
 AI/csharp_test/bin/
 AI/csharp_test/obj/
@@ -129,7 +128,6 @@ AI/.tmp_test/
 # TapNet v10 tap-model artifacts
 AI/cache_v10/
 AI/checkpoints_v10/
-AI/export_v10/
 AI/__pycache__/
 AI/tapnet_v10/__pycache__/
 AI/Mark/tools/__pycache__/
@@ -137,6 +135,5 @@ AI/Mark/tools/__pycache__/
 # TapNet v11 artifacts
 AI/cache_v11/
 AI/checkpoints_v11/
-AI/export_v11/
 AI/tapnet_v11/__pycache__/
 AI/__pycache__/

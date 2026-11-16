@@ -28,86 +28,83 @@
  "params": 56551,
  "macs": 789248,
  "delay_ms": 50.0,
- "cooldown_ms": 300.0,
+ "cooldown_ms": 300,
  "model_threshold": 0.5,
- "peak_threshold": 350.0,
- "peak_floor": 300.0,
+ "peak_threshold": 250.0,
+ "peak_floor": 100.0,
+ "accept_from": 1,
  "preprocessing": "raw 41x6 window (accel g, gyro rad/s) -> d, r=window-mean -> /scale -> BiGRU+attention || avg-pool+MLP -> LayerNorm -> head -> softmax",
  "metrics": {
   "test": {
-   "accuracy": 0.9540942928039702,
-   "macro_f1": 0.9129708679227825,
-   "balanced_accuracy": 0.9068764375462748,
-   "tap_accuracy": 0.8904593639575972,
-   "reject_accuracy": 0.988527724665392,
+   "accuracy": 0.9378698224852071,
+   "macro_f1": 0.9380904306542607,
+   "balanced_accuracy": 0.9389351885820812,
+   "tap_accuracy": 0.9363957597173145,
+   "reject_accuracy": 0.9454545454545454,
    "recall": [
-    0.988527724665392,
-    0.9259259259259259,
-    0.9152542372881356,
-    0.8909090909090909,
-    0.8392857142857143,
-    0.8813559322033898
+    0.9454545454545454,
+    0.9814814814814815,
+    0.9322033898305084,
+    0.9636363636363636,
+    0.9464285714285714,
+    0.864406779661017
    ],
    "precision": [
-    0.9791666666666666,
-    0.9803921568627451,
-    0.9310344827586207,
-    0.8305084745762712,
-    0.8703703703703703,
-    0.9285714285714286
+    0.8666666666666667,
+    0.9137931034482759,
+    0.9821428571428571,
+    0.9814814814814815,
+    0.9298245614035088,
+    0.9622641509433962
    ]
   },
   "none_breakdown": {
-   "silence": 0.998003992015968,
-   "reject": 0.7727272727272727
+   "silence": 0.9696969696969697,
+   "reject": 0.9090909090909091
   },
   "operating": [
    {
     "threshold": 0.2,
-    "tap_hit": 0.8904593639575972,
-    "none_false_accept": 0.011472275334608031
+    "tap_hit": 0.9363957597173145,
+    "none_false_accept": 0.05454545454545454
    },
    {
     "threshold": 0.3,
-    "tap_hit": 0.8904593639575972,
-    "none_false_accept": 0.011472275334608031
+    "tap_hit": 0.9363957597173145,
+    "none_false_accept": 0.05454545454545454
    },
    {
     "threshold": 0.4,
-    "tap_hit": 0.8904593639575972,
-    "none_false_accept": 0.0076481835564053535
+    "tap_hit": 0.9328621908127208,
+    "none_false_accept": 0.03636363636363636
    },
    {
     "threshold": 0.5,
-    "tap_hit": 0.8869257950530035,
-    "none_false_accept": 0.0076481835564053535
+    "tap_hit": 0.9222614840989399,
+    "none_false_accept": 0.01818181818181818
    },
    {
     "threshold": 0.6,
-    "tap_hit": 0.872791519434629,
-    "none_false_accept": 0.0057361376673040155
+    "tap_hit": 0.9081272084805654,
+    "none_false_accept": 0.01818181818181818
    },
    {
     "threshold": 0.7,
-    "tap_hit": 0.8621908127208481,
-    "none_false_accept": 0.0019120458891013384
+    "tap_hit": 0.901060070671378,
+    "none_false_accept": 0.0
    },
    {
     "threshold": 0.8,
-    "tap_hit": 0.8515901060070671,
+    "tap_hit": 0.8833922261484098,
     "none_false_accept": 0.0
    },
    {
     "threshold": 0.9,
-    "tap_hit": 0.833922261484099,
+    "tap_hit": 0.8480565371024735,
     "none_false_accept": 0.0
    }
   ],
-  "cv": 0.9499124806448842,
+  "cv": null,
   "cv_name": "v11-mlp64"
- },
- "files": {
-  "model": "tapnet_v11.bytes",
-  "parity": "parity_vector_v11.json"
  }
 }

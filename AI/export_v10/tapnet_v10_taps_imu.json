@@ -1,0 +1,79 @@
+{
+ "version": 10,
+ "task": "taps",
+ "classes": [
+  "none",
+  "left",
+  "right",
+  "up",
+  "down",
+  "front"
+ ],
+ "config": {
+  "use_imu": true,
+  "use_mic": false,
+  "imu_phase": false,
+  "h_gru": 32,
+  "attn": 16,
+  "h_head": 128,
+  "drop": 0.3
+ },
+ "window": {
+  "fs": 400,
+  "imu_pre_ms": 50.0,
+  "imu_post_ms": 50.0,
+  "imu_samples": 41,
+  "mic_post_ms": 330.0,
+  "mic_samples_needed": 5280,
+  "mic_rate": 16000,
+  "mic_samples_for_features": 5216
+ },
+ "features": {
+  "imu_dim": 168,
+  "mic_dim": 64,
+  "imu_t": 10,
+  "mic_t": 32,
+  "imu_frame": 4,
+  "imu_stft_n": 16,
+  "imu_bins": 8,
+  "mic_nfft": 256,
+  "mic_hop": 160,
+  "mic_bands": 16,
+  "mic_fmin": 200.0,
+  "mic_fmax": 7800.0,
+  "preemphasis": 0.97,
+  "floor_percentile": 20.0,
+  "floor_min_counts": 0.5
+ },
+ "params": 49063,
+ "macs": 403200,
+ "classes_tap_from": 0,
+ "note": "IMU-only variant: lower in-distribution accuracy but far better cross-device transfer than the fused model",
+ "metrics": {
+  "test": {
+   "macro_f1": 0.902700852712051,
+   "accuracy": 0.9103139013452914,
+   "balanced_accuracy": 0.9070410583568478,
+   "balanced_loss": 0.2947740430633227,
+   "recall": [
+    0.8636363636363636,
+    0.9473684210526315,
+    0.9166666666666666,
+    0.9210526315789473,
+    0.8461538461538461,
+    0.9473684210526315
+   ],
+   "precision": [
+    0.76,
+    0.9473684210526315,
+    0.9565217391304348,
+    0.8974358974358975,
+    0.9166666666666666,
+    0.9230769230769231
+   ],
+   "tap_accuracy": 0.9154228855721394,
+   "reject_accuracy": 0.8636363636363636
+  }
+ },
+ "parity_max_abs": 5.131959915161133e-05
+}

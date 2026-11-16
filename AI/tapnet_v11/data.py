@@ -48,6 +48,7 @@ V9_ROOTS = ["up", "down", "left", "right", "front", "More", "More2", "SensorLogg
 MARK_ROOTS = ["Mark/recordings", "Mark/recordings2"]
 
 SILENCE_PER_RECORDING = 6            # negative windows sampled per continuous recording
+NONE_TARGET = 370                     # total `none` windows kept: all rejects first, silence fills up
 SILENCE_GUARD_MS = 150.0             # keep this far away from the tap
 SILENCE_MAX_JERK = 200.0             # m/s^3: a real detector floor is >= 300
 SILENCE_SCAN_STEP_MS = 25.0
@@ -260,6 +261,42 @@ def scan(roots_v9=V9_ROOTS, roots_mark=MARK_ROOTS, verbose=True):
     return events, dropped
 
 
+def cap_none(events, target=NONE_TARGET, seed=69, verbose=True):
+    """Keep every `reject` window and fill the rest of the `none` budget with silence windows.
+
+    The silence windows are drawn at most one per recording, so the remaining negatives are spread
+    over as many different recordings (rooms, phones, sessions) as possible instead of piling up on a
+    few.
+    """
+    rejects = [e for e in events if e.kind == "reject"]
+    silence = [e for e in events if e.kind == "silence"]
+    others = [e for e in events if e.kind not in ("reject", "silence")]
+    keep_silence = max(0, target - len(rejects))
+    if len(silence) <= keep_silence:
+        kept_silence = silence
+    else:
+        by_recording = {}
+        for event in silence:
+            by_recording.setdefault(event.path, []).append(event)
+        recordings = sorted(by_recording)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(recordings)
+        kept_silence = []
+        for path in recordings:
+            if len(kept_silence) >= keep_silence:
+                break
+            kept_silence.append(by_recording[path][0])          # one window per recording
+        if len(kept_silence) < keep_silence:                    # top up only if there were too few
+            leftovers = [e for path in recordings for e in by_recording[path][1:]]
+            rng.shuffle(leftovers)
+            kept_silence += leftovers[:keep_silence - len(kept_silence)]
+    kept = others + rejects + kept_silence
+    if verbose:
+        print(f"none cap: {len(rejects)} rejects + {len(kept_silence)} silence "
+              f"(of {len(silence)}) = {len(rejects) + len(kept_silence)} `none` windows")
+    return kept
+
+
 # ----------------------------------------------------------------------------- cache
 def build_cache(events, path, verbose=True):
     windows = np.zeros((len(events), GRID_N, 6), np.float32)
@@ -302,13 +339,14 @@ def load_cache(path):
     return dict(arrays=arrays, meta=meta)
 
 
-def prepare(cache_path, force=False, verbose=True, **scan_kwargs):
+def prepare(cache_path, force=False, verbose=True, none_target=NONE_TARGET, **scan_kwargs):
     if os.path.exists(cache_path) and os.path.exists(cache_path + ".pkl") and not force:
         cache = load_cache(cache_path)
         if verbose:
             print(f"cache: reusing {cache_path} ({len(cache['arrays']['y'])} events)")
         return cache
     events, _dropped = scan(verbose=verbose, **scan_kwargs)
+    events = cap_none(events, target=none_target, verbose=verbose)
     arrays = build_cache(events, cache_path, verbose)
     return dict(arrays=arrays, meta=dict(events=events, classes=CLASSES))
 
