@@ -1,25 +1,23 @@
-// TapInference.cs - peak-gated tap classifier (TapNet v9: BiGRU + MLP hybrid, f32).
+// TapInference.cs - peak-gated tap classifier (TapNet v11: IMU-only BiGRU + MLP hybrid, f32).
 //
 //   sensors -> ring buffers -> PeakDetector (accel only, every sample, cheap)      threshold = peakThreshold
 //                                  |  peak found (and outside the cooldown)
 //                                  v
-//              wait until the window end (impact + 60 ms) has arrived in BOTH sensor streams
+//              wait until the window end (impact + 50 ms) has arrived in BOTH sensor streams
 //                                  |
 //                                  v
-//              zero-order-hold both sensors onto a fixed 400 Hz grid (W+1 raw samples) -> TapNet (once) -> softmax
+//              zero-order-hold both sensors onto a fixed 400 Hz grid (41 raw samples) -> TapNet (once) -> softmax
 //                                  |
 //                                  v
-//              accepted if prob >= threshold (the model has no `none` class; low-confidence triggers are rejected)
+//              arg-max `none` (index 0) rejects; a tap class with prob >= threshold is accepted
 //
 // Two separate sensitivities:
 //   peakThreshold : the TAP DETECTOR's derivative threshold (m/s^3). Only if the accel derivative crosses it is the net
 //                   invoked at all. LOWER = lighter taps reach the net (and more non-tap triggers, which the net rejects).
 //   threshold     : the MODEL's minimum class probability to accept the result.
-// Both start from the values picked on validation data (stored in the model file); change them freely
-// (peakThreshold should stay >= the training floor shown in the status line).
+// Both start from the values picked on validation data (stored in the model file); change them freely.
 //
-// Model file: Assets/Resources/tapnet.bytes (the exporter writes it; settings are in its header).
-// Little-endian, for each array an int32 element count then float32 values; see TapNet below.
+// Model file: Assets/Resources/tapnet_v11.bytes (see TapNet below).
 //
 // Android 12+ caps sensors at 200 Hz unless the manifest has
 //     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS"/>
@@ -33,25 +31,25 @@ using UnityEngine;
 
 public class TapInference : MonoBehaviour
 {
-    // MUST match the model file's classes.  TapClass0.. are all accepted classes; there is no `none`
-    // output: an ambiguous/OOD trigger is rejected by `threshold` on the softmax maximum.
-    public static readonly string[] Classes = { "left", "right", "up", "down", "front" };
-    public const int TapClass0 = 0;
+    // MUST match the model file's classes.  Index >= TapClass0 are real taps; `none` (0) is the
+    // explicit reject class (handling, re-grips, knocks on other faces).
+    public static readonly string[] Classes = { "none", "left", "right", "up", "down", "front" };
+    public const int TapClass0 = 1;
     public const int Ch = 6;
 
     // ---- tunables ----
     // "Fs" is only the UI tick base: 1 tick = 1/Fs s = 20 ms. TapDebugUI converts ticks -> ms with it. The model's own grid rate comes from the model file.
-    public static int Fs = 50;
+    public static int Fs = 100;   // UI tick base: 10 ms per tick (the v11 window ends impact + 50 ms)
     public volatile float peakThreshold = 350f;   // TAP DETECTOR sensitivity, m/s^3 (lower = lighter taps trigger). Unity default; set useModelPeakThreshold to take the file's value
-    public volatile float threshold = 0.8f;       // MODEL: min softmax probability to accept a tap (Unity default; set useModelThreshold to take the file's value)
-    public volatile int cooldownSamples = 13;     // [ticks] ignore new peaks this long after the previous impact  (13 = 260 ms)
-    public volatile int confirmSamples = 3;       // [ticks] window end = impact + this; clamped to the trained 20..100 ms  (3 = 60 ms)
+    public volatile float threshold = 0.5f;       // MODEL: min softmax probability to accept a tap (v11 has an explicit `none` class, so 0.5 keeps 0.887 of taps at 0.8% reject leaks)
+    public volatile int cooldownSamples = 30;     // [ticks] ignore new peaks this long after the previous impact  (30 = 300 ms)
+    public volatile int confirmSamples = 5;       // [ticks] window end = impact + this (5 = 50 ms, the v11 post-impact span)
     public volatile int inferStride = 1;          // [unused: the net runs once per peak; kept so older UI code compiles]
     public bool useModelDefaults = true;          // true = take delay / cooldown (and the thresholds if their use flags are on) from the model file at start
     public bool useModelPeakThreshold = false;    // true = also take the model file's detector threshold (250 m/s^3) instead of the Unity default 350
     public bool useModelThreshold = false;        // true = also take the model file's calibrated threshold (0.20) instead of the Unity default 0.80
     public int sensorPeriodUs = 2500;             // ask Android for 400 Hz
-    public string modelName = "tapnet";           // Resources/<modelName>.bytes
+    public string modelName = "tapnet_v11";       // Resources/<modelName>.bytes
 
     public class Info                             // debug snapshot, filled by Fill()
     {
@@ -104,7 +102,7 @@ public class TapInference : MonoBehaviour
         if (loadMsg.Length > 0) parts.Add(loadMsg);
         if (net != null)
         {
-            parts.Add("Hybrid BiGRU+MLP f32, grid " + net.Fs + " Hz, window ends " + DelayMs().ToString("F0") + " ms after impact | peaks " + info.peakCount + " -> taps " + info.tapCount);
+            parts.Add("v11 BiGRU+MLP f32, grid " + net.Fs + " Hz, window ends " + DelayMs().ToString("F0") + " ms after impact | peaks " + info.peakCount + " -> taps " + info.tapCount);
             if (!useModelPeakThreshold && Mathf.Abs(net.PeakRun - peakThreshold) > 1f)
                 parts.Add("note: peakThreshold " + peakThreshold.ToString("F0") + " (Unity default; model file picked " + net.PeakRun.ToString("F0") + " - enable useModelPeakThreshold to use it)");
             if (!useModelThreshold && Mathf.Abs(net.Thr - threshold) > 1e-4f)
@@ -379,20 +377,22 @@ public class TapInference : MonoBehaviour
 // ================================================================ model
 sealed class TapNet
 {
-    public const int FormatVersion = 9;
+    public const int FormatVersion = 11;
     public const float DelayMinMs = 20f, DelayMaxMs = 100f;
 
-    public readonly int Fs, W, NCls, C, Pool, HG, HM, HH, Attn, DG, DM;
-    public readonly bool UseRaw, Bidir, UseGru, UseMlp;
+    public readonly int Fs, W, NCls, Pool, HG, HM, HH, Attn;
+    public readonly bool UseMlp;
     public readonly float DelayMs, CoolMs, Thr, PeakRun, PeakFloor;
+    public const int C = 12;                 // 6 raw + 6 difference channels
 
     readonly float[] scaleD, scaleR;
-    readonly float[] wihF, whhF, bihF, bhhF, wihB, whhB, bihB, bhhB;
+    readonly float[] wihF, whhF, bihF, bhhF;
+    readonly float[] wihB, whhB, bihB, bhhB;
     readonly float[] attnW, attnB, attnV, attnBV;
-    readonly float[] mlpW1, mlpB1, mlpW2, mlpB2;
+    readonly float[] mlpW1, mlpB1;
     readonly float[] lnW, lnB, headW1, headB1, headW2, headB2;
 
-    readonly float[] mean, x, hOut, alpha, ctx, pooled, m1, m2, z, probs, logits;
+    readonly float[] mean, x, hOut, alpha, ctx, flat, m1, z, probs, logits;
     readonly float[] gi, gh, hh, headTmp;
 
     public TapNet(byte[] data)
@@ -411,62 +411,48 @@ sealed class TapNet
                 arrays.Add(a);
             }
         }
-        if (arrays.Count < 20) throw new Exception("expected a v9 hybrid model, got " + arrays.Count + " arrays");
+        if (arrays.Count < 23) throw new Exception("expected a v11 model (23 arrays), got " + arrays.Count);
         var cfg = arrays[0];
-        if (cfg.Length < 18 || (int)cfg[0] != FormatVersion) throw new Exception("not a v9 model (cfg[0]=" + (cfg.Length > 0 ? cfg[0] : -1) + ")");
-        Fs = (int)cfg[1]; W = (int)cfg[2]; DelayMs = cfg[3]; CoolMs = cfg[4]; Thr = cfg[5]; NCls = (int)cfg[6];
-        PeakRun = cfg[7]; PeakFloor = cfg[8];
-        UseRaw = cfg[9] != 0; Bidir = cfg[10] != 0; Pool = (int)cfg[11];
-        HG = (int)cfg[12]; HM = (int)cfg[13]; HH = (int)cfg[14]; Attn = (int)cfg[15];
-        UseGru = cfg[16] != 0; UseMlp = cfg[17] != 0;
-        if (Fs <= 0 || W <= 0 || NCls <= 0 || Pool <= 0 || W % Pool != 0) throw new Exception("bad cfg (W/Pool)");
-        if (!UseGru && !UseMlp) throw new Exception("model has neither branch");
-        C = UseRaw ? 12 : 6;
-        DG = UseGru ? HG * (Bidir ? 2 : 1) : 0;
-        DM = UseMlp ? HM : 0;
+        if (cfg.Length < 18 || (int)cfg[0] != FormatVersion)
+            throw new Exception("not a v11 model (cfg[0]=" + (cfg.Length > 0 ? cfg[0] : -1) + ")");
+        Fs = (int)cfg[1]; W = (int)cfg[2]; DelayMs = cfg[3]; CoolMs = cfg[4]; Thr = cfg[5];
+        NCls = (int)cfg[6]; PeakRun = cfg[7]; PeakFloor = cfg[8];
+        Pool = (int)cfg[11]; HG = (int)cfg[12]; HM = (int)cfg[13]; HH = (int)cfg[14];
+        Attn = (int)cfg[15]; UseMlp = cfg[17] != 0;
+        if (Fs <= 0 || W <= 0 || NCls <= 0 || Pool <= 0 || W % Pool != 0)
+            throw new Exception("bad cfg (W/Pool)");
+        int DG = 2 * HG;
 
         int idx = 1;
         scaleD = Take(arrays, ref idx); scaleR = Take(arrays, ref idx);
-        if (UseGru)
-        {
-            wihF = Take(arrays, ref idx); whhF = Take(arrays, ref idx); bihF = Take(arrays, ref idx); bhhF = Take(arrays, ref idx);
-            if (Bidir) { wihB = Take(arrays, ref idx); whhB = Take(arrays, ref idx); bihB = Take(arrays, ref idx); bhhB = Take(arrays, ref idx); }
-            attnW = Take(arrays, ref idx); attnB = Take(arrays, ref idx); attnV = Take(arrays, ref idx); attnBV = Take(arrays, ref idx);
-        }
-        if (UseMlp)
-        {
-            mlpW1 = Take(arrays, ref idx); mlpB1 = Take(arrays, ref idx); mlpW2 = Take(arrays, ref idx); mlpB2 = Take(arrays, ref idx);
-        }
+        wihF = Take(arrays, ref idx); whhF = Take(arrays, ref idx);
+        bihF = Take(arrays, ref idx); bhhF = Take(arrays, ref idx);
+        wihB = Take(arrays, ref idx); whhB = Take(arrays, ref idx);
+        bihB = Take(arrays, ref idx); bhhB = Take(arrays, ref idx);
+        attnW = Take(arrays, ref idx); attnB = Take(arrays, ref idx);
+        attnV = Take(arrays, ref idx); attnBV = Take(arrays, ref idx);
+        if (UseMlp) { mlpW1 = Take(arrays, ref idx); mlpB1 = Take(arrays, ref idx); }
         lnW = Take(arrays, ref idx); lnB = Take(arrays, ref idx);
-        headW1 = Take(arrays, ref idx); headB1 = Take(arrays, ref idx); headW2 = Take(arrays, ref idx); headB2 = Take(arrays, ref idx);
+        headW1 = Take(arrays, ref idx); headB1 = Take(arrays, ref idx);
+        headW2 = Take(arrays, ref idx); headB2 = Take(arrays, ref idx);
 
-        int D = DG + DM, pIn = W / Pool * C;
+        int d = DG + (UseMlp ? HM : 0), pIn = W / Pool * C;
         Check(scaleD.Length == 6, "scale_d"); Check(scaleR.Length == 6, "scale_r");
-        if (UseGru)
-        {
-            Check(wihF.Length == 3 * HG * C, "Wih_f"); Check(whhF.Length == 3 * HG * HG, "Whh_f");
-            Check(bihF.Length == 3 * HG && bhhF.Length == 3 * HG, "b_f");
-            if (Bidir)
-            {
-                Check(wihB.Length == 3 * HG * C, "Wih_b"); Check(whhB.Length == 3 * HG * HG, "Whh_b");
-                Check(bihB.Length == 3 * HG && bhhB.Length == 3 * HG, "b_b");
-            }
-            Check(attnW.Length == Attn * DG, "attn_w"); Check(attnB.Length == Attn, "attn_b");
-            Check(attnV.Length == Attn, "attn_v"); Check(attnBV.Length == 1, "attn_bv");
-        }
-        if (UseMlp)
-        {
-            Check(mlpW1.Length == HM * pIn, "mlp_w1"); Check(mlpB1.Length == HM, "mlp_b1");
-            Check(mlpW2.Length == HM * HM, "mlp_w2"); Check(mlpB2.Length == HM, "mlp_b2");
-        }
-        Check(lnW.Length == D && lnB.Length == D, "layernorm");
-        Check(headW1.Length == HH * D, "head_w1"); Check(headB1.Length == HH, "head_b1");
+        Check(wihF.Length == 3 * HG * C, "Wih_f"); Check(whhF.Length == 3 * HG * HG, "Whh_f");
+        Check(bihF.Length == 3 * HG && bhhF.Length == 3 * HG, "b_f");
+        Check(wihB.Length == 3 * HG * C, "Wih_b"); Check(whhB.Length == 3 * HG * HG, "Whh_b");
+        Check(bihB.Length == 3 * HG && bhhB.Length == 3 * HG, "b_b");
+        Check(attnW.Length == Attn * DG, "attn_w"); Check(attnB.Length == Attn, "attn_b");
+        Check(attnV.Length == Attn, "attn_v"); Check(attnBV.Length == 1, "attn_bv");
+        if (UseMlp) { Check(mlpW1.Length == HM * pIn, "mlp_w1"); Check(mlpB1.Length == HM, "mlp_b1"); }
+        Check(lnW.Length == d && lnB.Length == d, "layernorm");
+        Check(headW1.Length == HH * d, "head_w1"); Check(headB1.Length == HH, "head_b1");
         Check(headW2.Length == NCls * HH, "head_w2"); Check(headB2.Length == NCls, "head_b2");
 
         mean = new float[6]; x = new float[W * C];
         hOut = new float[W * DG]; alpha = new float[W]; ctx = new float[DG];
-        pooled = new float[pIn]; m1 = new float[HM]; m2 = new float[HM];
-        z = new float[D]; probs = new float[NCls]; logits = new float[NCls];
+        flat = new float[pIn]; m1 = new float[UseMlp ? HM : 1];
+        z = new float[d]; probs = new float[NCls]; logits = new float[NCls];
         gi = new float[3 * HG]; gh = new float[3 * HG]; hh = new float[HG]; headTmp = new float[HH];
     }
 
@@ -485,7 +471,6 @@ sealed class TapNet
 
     static float Gelu(float v)
     {
-        // matches torch.nn.GELU(approximate="tanh")
         return 0.5f * v * (1f + MathF.Tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
     }
 
@@ -502,7 +487,8 @@ sealed class TapNet
 
     public float[] ForwardLogits(float[] R)
     {
-        if (R.Length != (W + 1) * 6) throw new Exception("window must have " + ((W + 1) * 6) + " floats, got " + R.Length);
+        if (R.Length != (W + 1) * 6)
+            throw new Exception("window must have " + ((W + 1) * 6) + " floats, got " + R.Length);
         // ---- preprocessing: first difference + window-demeaned raw, per-channel scale
         for (int c = 0; c < 6; c++)
         {
@@ -516,49 +502,43 @@ sealed class TapNet
             for (int c = 0; c < 6; c++)
             {
                 x[xo + c] = (R[row + c] - R[row - 6 + c]) / scaleD[c];
-                if (UseRaw) x[xo + 6 + c] = (R[row + c] - mean[c]) / scaleR[c];
+                x[xo + 6 + c] = (R[row + c] - mean[c]) / scaleR[c];
             }
         }
 
-        // ---- GRU branch (bidirectional; outputs aligned to t)
-        if (UseGru)
+        int DG = 2 * HG;
+        // ---- BiGRU
+        Array.Clear(hh, 0, HG);
+        for (int t = 0; t < W; t++) GruStep(x, t * C, hh, wihF, whhF, bihF, bhhF, hOut, t * DG);
+        Array.Clear(hh, 0, HG);
+        for (int t = W - 1; t >= 0; t--) GruStep(x, t * C, hh, wihB, whhB, bihB, bhhB, hOut, t * DG + HG);
+
+        // ---- attention pooling
+        float maxE = float.MinValue;
+        for (int t = 0; t < W; t++)
         {
-            Array.Clear(hh, 0, HG);
-            for (int t = 0; t < W; t++)
-                GruStep(x, t * C, hh, wihF, whhF, bihF, bhhF, hOut, t * DG);
-            if (Bidir)
+            float e = attnBV[0];
+            for (int k = 0; k < Attn; k++)
             {
-                Array.Clear(hh, 0, HG);
-                for (int t = W - 1; t >= 0; t--)
-                    GruStep(x, t * C, hh, wihB, whhB, bihB, bhhB, hOut, t * DG + HG);
+                float s = attnB[k];
+                int row = k * DG;
+                for (int i = 0; i < DG; i++) s += attnW[row + i] * hOut[t * DG + i];
+                e += attnV[k] * MathF.Tanh(s);
             }
-            // attention pooling
-            float maxE = float.MinValue;
-            for (int t = 0; t < W; t++)
-            {
-                float e = attnBV[0];
-                for (int k = 0; k < Attn; k++)
-                {
-                    float s = attnB[k];
-                    int row = k * DG;
-                    for (int i = 0; i < DG; i++) s += attnW[row + i] * hOut[t * DG + i];
-                    e += attnV[k] * MathF.Tanh(s);
-                }
-                alpha[t] = e;
-                if (e > maxE) maxE = e;
-            }
-            float sum = 0f;
-            for (int t = 0; t < W; t++) { alpha[t] = MathF.Exp(alpha[t] - maxE); sum += alpha[t]; }
-            for (int i = 0; i < DG; i++) ctx[i] = 0f;
-            for (int t = 0; t < W; t++)
-            {
-                float a = alpha[t];
-                for (int i = 0; i < DG; i++) ctx[i] += a * hOut[t * DG + i];
-            }
-            for (int i = 0; i < DG; i++) ctx[i] /= sum;
+            alpha[t] = e;
+            if (e > maxE) maxE = e;
         }
+        float sumE = 0f;
+        for (int t = 0; t < W; t++) { alpha[t] = MathF.Exp(alpha[t] - maxE); sumE += alpha[t]; }
+        for (int i = 0; i < DG; i++) ctx[i] = 0f;
+        for (int t = 0; t < W; t++)
+        {
+            float a = alpha[t];
+            for (int i = 0; i < DG; i++) ctx[i] += a * hOut[t * DG + i];
+        }
+        for (int i = 0; i < DG; i++) ctx[i] /= sumE;
 
-        // ---- MLP branch: average pool x (C, W/Pool), channels-major flatten (like torch avg_pool1d)
+        // ---- MLP branch: average pool x (12, W/Pool), channel-major flatten
         if (UseMlp)
         {
             int wp = W / Pool;
@@ -567,29 +547,21 @@ sealed class TapNet
                 {
                     float s = 0f;
                     for (int p = 0; p < Pool; p++) s += x[(t * Pool + p) * C + c];
-                    pooled[c * wp + t] = s / Pool;
+                    flat[c * wp + t] = s / Pool;
                 }
-            int pIn = pooled.Length;
             for (int o = 0; o < HM; o++)
             {
                 float s = mlpB1[o];
-                int row = o * pIn;
-                for (int i = 0; i < pIn; i++) s += mlpW1[row + i] * pooled[i];
+                int row = o * flat.Length;
+                for (int i = 0; i < flat.Length; i++) s += mlpW1[row + i] * flat[i];
                 m1[o] = Gelu(s);
-            }
-            for (int o = 0; o < HM; o++)
-            {
-                float s = mlpB2[o];
-                int row = o * HM;
-                for (int i = 0; i < HM; i++) s += mlpW2[row + i] * m1[i];
-                m2[o] = Gelu(s);
             }
         }
 
         // ---- fusion + LayerNorm + head
-        int d = DG + DM;
+        int d = DG + (UseMlp ? HM : 0);
         for (int i = 0; i < DG; i++) z[i] = ctx[i];
-        for (int i = 0; i < DM; i++) z[DG + i] = m2[i];
+        if (UseMlp) for (int i = 0; i < HM; i++) z[DG + i] = m1[i];
         float mu = 0f;
         for (int i = 0; i < d; i++) mu += z[i];
         mu /= d;

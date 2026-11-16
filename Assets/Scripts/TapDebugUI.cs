@@ -15,7 +15,7 @@ public class TapDebugUI : MonoBehaviour
     TapInference inf; readonly TapInference.Info d = new TapInference.Info();
     readonly List<string> log = new List<string>();
     int seenTaps; float flashT = -10f; string flashText = "";
-    static readonly Color[] Cols = { new Color(.3f,.7f,1), new Color(1,.6f,.2f), new Color(.5f,1,.5f),
+    static readonly Color[] Cols = { Color.gray, new Color(.3f,.7f,1), new Color(1,.6f,.2f), new Color(.5f,1,.5f),
         new Color(1,.4f,.6f), new Color(.8f,.5f,1) };                                                                        // one per TapInference.Classes entry
 
     static float MsPerTick { get { return 1000f / TapInference.Fs; } }

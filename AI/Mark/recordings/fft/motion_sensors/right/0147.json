@@ -1,0 +1,36 @@
+{
+ "class": "right",
+ "detector_params": {
+  "area_ratio_threshold_percent": 15.0,
+  "area_start_hz": 50,
+  "area_sum_threshold": 15.0,
+  "max_frequency_hz": 200,
+  "min_samples": 8,
+  "window_seconds": 0.1
+ },
+ "floors": {
+  "L": 1.4345469075071593,
+  "R": 1.4603904697386108
+ },
+ "imu_corroboration": {},
+ "imu_rate_hz": 402.5072984635894,
+ "imu_window_ns": [
+  2433534955063757,
+  2433535555063757
+ ],
+ "mic_coverage": 0.999219,
+ "mic_window_ns": [
+  2433534955063757,
+  2433535755063757
+ ],
+ "mode": "right",
+ "notes": "",
+ "operator": "",
+ "phone": "phone1",
+ "schema_version": 1,
+ "session": "session1",
+ "t_detect_ns": 2433535355063757,
+ "t_end_ns": null,
+ "t_onset_ns": null,
+ "trigger": "tap_fft"
+}
