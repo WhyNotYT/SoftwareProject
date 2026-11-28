@@ -95,14 +95,16 @@ AI/train_tapnet_v13.py                 prep / screen / confirm / final (--grid, 
 AI/export_v13/tapnet_v13.npz|json      reference model (torch<->numpy parity 4.5e-6)
 AI/export_v13/tapnet_v13.bytes         Unity model, 615 kB, 25 arrays
 AI/export_v13/parity_vector_v13.json   64 real windows + reference probabilities
-Assets/Resources/tapnet_v13.bytes      what Unity loads
-Assets/Scripts/TapInference.cs         v13 model class (identical to the tested C#), modelName = "tapnet_v13"
+Assets/CardboardTap/Resources/tapnet_v13.bytes      what Unity loads
+Assets/CardboardTap/Runtime/TapNet.cs               v13 inference (identical to the tested C#)
+Assets/CardboardTap/Runtime/CardboardTapRunner.cs   Unity backend / worker thread
+Assets/CardboardTap/Runtime/CardboardTap.cs         static CardboardTap.OnTap / OnSlide API
 ```
 
 * **C# ↔ NumPy parity 4.6e-6** over 64 windows; **1.33 ms/window** desktop Release single thread
   (v12: 0.9 ms; the extra cost is 1.7× the MACs — on the phone expect ~30–35 ms, still in budget).
-* Unity: same 41-sample window at impact + 50 ms, 6 classes, `none` at index 0, threshold 0.5
-  default (change `threshold` in the inspector or `useModelThreshold` to take the file's value).
+* Unity: same 41-sample window at impact + 50 ms, 6 classes, `none` at index 0, threshold 0.8
+  default (edit `CardboardTap.TapThreshold` at runtime; `useModelThreshold` no longer exists).
 
 Retrain: `cd AI && .venv/bin/python train_tapnet_v13.py --stage all --device cuda --unity`
 
