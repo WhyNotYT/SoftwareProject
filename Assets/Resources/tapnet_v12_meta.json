@@ -1,0 +1,110 @@
+{
+ "version": 12,
+ "classes": [
+  "none",
+  "left",
+  "right",
+  "up",
+  "down",
+  "front"
+ ],
+ "window": {
+  "fs": 400,
+  "pre_ms": 50.0,
+  "post_ms": 50.0,
+  "samples": 41,
+  "grid_samples_per_s": 400
+ },
+ "config": {
+  "h_gru": 96,
+  "h_mlp": 48,
+  "n_mlp": 1,
+  "h_head": 128,
+  "attn": 16,
+  "drop": 0.3,
+  "drop_head": 0.2,
+  "silence_share_of_none": 0.5
+ },
+ "params": 82871,
+ "macs": 2627328,
+ "delay_ms": 50.0,
+ "cooldown_ms": 300,
+ "model_threshold": 0.5,
+ "peak_threshold": 250.0,
+ "peak_floor": 100.0,
+ "accept_from": 1,
+ "preprocessing": "raw 41x6 window (accel g, gyro rad/s) -> d, r=window-mean -> /scale -> BiGRU+attention -> MLP -> LayerNorm -> head -> softmax",
+ "metrics": {
+  "test": {
+   "accuracy": 0.9,
+   "macro_f1": 0.9012715994828006,
+   "balanced_accuracy": 0.9020442669347553,
+   "tap_accuracy": 0.9066666666666666,
+   "reject_accuracy": 0.8666666666666667,
+   "recall": [
+    0.8666666666666667,
+    0.9074074074074074,
+    0.8813559322033898,
+    0.9818181818181818,
+    0.8767123287671232,
+    0.8983050847457628
+   ],
+   "precision": [
+    0.7878787878787878,
+    0.9423076923076923,
+    0.9122807017543859,
+    0.9152542372881356,
+    0.9411764705882353,
+    0.9137931034482759
+   ]
+  },
+  "none_breakdown": {
+   "silence": 0.8,
+   "reject": 0.8727272727272727
+  },
+  "operating": [
+   {
+    "threshold": 0.2,
+    "tap_hit": 0.9066666666666666,
+    "none_false_accept": 0.13333333333333333
+   },
+   {
+    "threshold": 0.3,
+    "tap_hit": 0.9066666666666666,
+    "none_false_accept": 0.13333333333333333
+   },
+   {
+    "threshold": 0.4,
+    "tap_hit": 0.9066666666666666,
+    "none_false_accept": 0.13333333333333333
+   },
+   {
+    "threshold": 0.5,
+    "tap_hit": 0.9066666666666666,
+    "none_false_accept": 0.11666666666666667
+   },
+   {
+    "threshold": 0.6,
+    "tap_hit": 0.9066666666666666,
+    "none_false_accept": 0.11666666666666667
+   },
+   {
+    "threshold": 0.7,
+    "tap_hit": 0.9033333333333333,
+    "none_false_accept": 0.11666666666666667
+   },
+   {
+    "threshold": 0.8,
+    "tap_hit": 0.9033333333333333,
+    "none_false_accept": 0.11666666666666667
+   },
+   {
+    "threshold": 0.9,
+    "tap_hit": 0.8966666666666666,
+    "none_false_accept": 0.08333333333333333
+   }
+  ],
+  "cv": NaN,
+  "name": "g96-m48x1"
+ }
+}

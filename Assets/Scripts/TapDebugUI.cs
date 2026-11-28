@@ -101,6 +101,7 @@ public class TapDebugUI : MonoBehaviour
         GUI.Label(new Rect(pad, y, colW, u * 2f), $"tap detector threshold {inf.peakThreshold:F0}  (lower = lighter taps trigger)", txt);
         float lv = GUI.HorizontalSlider(new Rect(pad, y + u * 2f, colW, u * 2.5f), Mathf.Log(inf.peakThreshold), Mathf.Log(100f), Mathf.Log(5000f));   // log scale
         if (Mathf.Abs(lv - Mathf.Log(inf.peakThreshold)) > 1e-4f) inf.peakThreshold = Mathf.Exp(lv);
+        if (GUI.changed) inf.Apply(d);                                              // sliders -> live model
 
         // ---- right column: debug text + tap log (stops above the bottom label)
         float x = Screen.width / 2f + pad / 2f; y = top;

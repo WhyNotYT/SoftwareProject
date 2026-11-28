@@ -165,15 +165,15 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::TapInference
   peakThreshold: 350
-  threshold: 0.8
-  cooldownSamples: 13
-  confirmSamples: 3
+  threshold: 0.9
+  cooldownSamples: 30
+  confirmSamples: 5
   inferStride: 1
-  useModelDefaults: 1
+  useModelDefaults: 0
   useModelPeakThreshold: 0
   useModelThreshold: 0
   sensorPeriodUs: 2500
-  modelName: tapnet
+  modelName: tapnet_v13
 --- !u!114 &1993547621
 MonoBehaviour:
   m_ObjectHideFlags: 0

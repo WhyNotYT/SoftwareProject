@@ -46,6 +46,7 @@ MODE_MAP = {"top": "up", "bottom": "down"}
 V9_ROOTS = ["up", "down", "left", "right", "front", "More", "More2", "SensorLogger"]
 # new event dumps (100 ms IMU around the trigger)
 MARK_ROOTS = ["Mark/recordings", "Mark/recordings2"]
+REJECT_ROOTS = ["Mark/rejects"]          # 5 s continuous reject recordings (old-style CSVs)
 
 SILENCE_PER_RECORDING = 6            # negative windows sampled per continuous recording
 NONE_TARGET = 370                     # total `none` windows kept: all rejects first, silence fills up
@@ -239,7 +240,36 @@ def scan_mark(root, verbose=True):
     return events, dropped
 
 
-def scan(roots_v9=V9_ROOTS, roots_mark=MARK_ROOTS, verbose=True):
+def scan_rejects(root, verbose=True):
+    """Event dumps under `Mark/rejects/<kind>/NNNN.csv` (100 ms IMU around a rejected trigger).
+
+    Same layout as `Mark/recordings`: one `none` / `reject` event per file, anchored on the
+    centre of the dump (a rejected trigger has no jerk peak to anchor on).
+    """
+    root_path = Path(root)
+    events, dropped = [], []
+    for kind_dir in sorted(p for p in root_path.glob("*") if p.is_dir()):
+        mode = kind_dir.name
+        for csv_path in sorted(kind_dir.glob("*.csv")):
+            try:
+                t, accel, gyro_t, gyro_rs = read_imu(csv_path)
+            except Exception as error:
+                dropped.append((str(csv_path), repr(error)))
+                continue
+            if len(t) < 10:
+                dropped.append((str(csv_path), "too few rows"))
+                continue
+            anchor = int(t[len(t) // 2])
+            events.append(Event(f"mark/{root_path.name}", str(csv_path), "none", 0,
+                                "reject", anchor, f"{root_path.name}/{mode}/{csv_path.stem}"))
+    if verbose:
+        print(f"  {root}: {len(events)} reject windows from "
+              f"{len(set(e.path for e in events))} recordings "
+              f"({dict(Counter(e.name.split('/')[2] for e in events))})")
+    return events, dropped
+
+
+def scan(roots_v9=V9_ROOTS, roots_mark=MARK_ROOTS, reject_roots=REJECT_ROOTS, verbose=True):
     events, dropped = [], []
     for root in roots_v9:
         if Path(root).is_dir():
@@ -253,6 +283,12 @@ def scan(roots_v9=V9_ROOTS, roots_mark=MARK_ROOTS, verbose=True):
             events += got; dropped += lost
         elif verbose:
             print(f"  {root}: missing")
+    for root in reject_roots:
+        if Path(root).is_dir():
+            got, lost = scan_rejects(root, verbose)
+            events += got; dropped += lost
+        elif verbose:
+            print(f"  {root}: missing")
     if verbose:
         print(f"scan: {len(events)} events")
         print("  per class:", dict(sorted(Counter(e.cls for e in events).items())))
@@ -261,7 +297,9 @@ def scan(roots_v9=V9_ROOTS, roots_mark=MARK_ROOTS, verbose=True):
     return events, dropped
 
 
-def cap_none(events, target=NONE_TARGET, seed=69, verbose=True):
+def cap_none(events, target=None, seed=69, verbose=True):
+    """`target=None` -> the average tap-class count (v12's rule: keeps the classes balanced even
+    when new recordings change how many taps exist)."""
     """Keep every `reject` window and fill the rest of the `none` budget with silence windows.
 
     The silence windows are drawn at most one per recording, so the remaining negatives are spread
@@ -271,6 +309,31 @@ def cap_none(events, target=NONE_TARGET, seed=69, verbose=True):
     rejects = [e for e in events if e.kind == "reject"]
     silence = [e for e in events if e.kind == "silence"]
     others = [e for e in events if e.kind not in ("reject", "silence")]
+    if target is None:
+        tap_counts = Counter(e.cls for e in others if e.kind == "tap")
+        target = int(round(sum(tap_counts.values()) / max(1, len(tap_counts))))
+        if verbose:
+            print(f"none target: average of the tap classes = {target}")
+    reject_quota = target if target * 4 < len(rejects) else int(round(target * 0.75))
+    if len(rejects) > reject_quota:
+        # rejects alone exceed their quota: subsample to it, stratified by kind x source,
+        # and leave the remaining quarter of the budget to silence (both kinds matter)
+        target_rejects = reject_quota
+        rng = np.random.default_rng(seed)
+        groups = {}
+        for event in rejects:
+            groups.setdefault((event.name.split("/")[1], event.source), []).append(event)
+        kept_rejects, total = [], sum(len(v) for v in groups.values())
+        for key, group in sorted(groups.items()):
+            quota = max(1, int(round(target_rejects * len(group) / total)))
+            order = rng.permutation(len(group))
+            kept_rejects += [group[i] for i in order[:quota]]
+        if len(kept_rejects) > target_rejects:
+            kept_rejects = [kept_rejects[i] for i in rng.permutation(len(kept_rejects))[:target_rejects]]
+        rejects = kept_rejects
+        if verbose:
+            print(f"none cap: {len(rejects)} rejects subsampled "
+                  f"(of {sum(len(v) for v in groups.values())}) to quota {target_rejects}")
     keep_silence = max(0, target - len(rejects))
     if len(silence) <= keep_silence:
         kept_silence = silence

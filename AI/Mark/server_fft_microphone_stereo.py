@@ -26,7 +26,7 @@ HOST = "0.0.0.0"
 PORT = 5000
 
 # Tap detection
-MODE = "change_hand_reject"                 # Folder name for recordings: right, left, top, ...
+MODE = "phone_on_table_reject"                 # Folder name for recordings: right, left, top, ...
 DETECTION_SENSOR = "accel"      # "accel" or "gyro"
 THRESHOLD = 20                # Threshold applied to the sensor derivative
 COOLDOWN_SAMPLES = 10           # Ignore this many detection-sensor samples after a tap

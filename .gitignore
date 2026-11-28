@@ -137,3 +137,15 @@ AI/cache_v11/
 AI/checkpoints_v11/
 AI/tapnet_v11/__pycache__/
 AI/__pycache__/
+
+# TapNet v12 artifacts
+AI/cache_v12/
+AI/checkpoints_v12/
+AI/export_v12/
+AI/tapnet_v12/__pycache__/
+
+# TapNet v13 artifacts
+AI/cache_v13/
+AI/checkpoints_v13/
+AI/export_v13/
+AI/tapnet_v13/__pycache__/
