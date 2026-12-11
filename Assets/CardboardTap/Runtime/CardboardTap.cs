@@ -6,19 +6,29 @@
 //
 //   public class MyBehaviour : MonoBehaviour
 //   {
-//       void OnEnable()  { CardboardTap.OnTap += HandleTap; CardboardTap.OnSlide += HandleSlide; }
-//       void OnDisable() { CardboardTap.OnTap -= HandleTap; CardboardTap.OnSlide -= HandleSlide; }
+//       void OnEnable()
+//       {
+//           CardboardTap.OnTap += HandleTap;
+//           CardboardTap.OnSlide += HandleSlide;
+//           CardboardTap.OnSlideDirection += HandleSlideDirection;
+//       }
+//       void OnDisable()
+//       {
+//           CardboardTap.OnTap -= HandleTap;
+//           CardboardTap.OnSlide -= HandleSlide;
+//           CardboardTap.OnSlideDirection -= HandleSlideDirection;
+//       }
 //
 //       void HandleTap(CardboardTap.Direction direction) => Debug.Log(direction);
 //       void HandleSlide() => Debug.Log("slide");
+//       void HandleSlideDirection(CardboardTap.SlideDirection dir) => Debug.Log(dir);
 //   }
 //
-// No instance or scene setup is required: a hidden runner object is created automatically.
-//
 // Play mode in the editor uses the keyboard:
-//   W = Top, S = Bottom, A = Left, D = Right, F = Front, R = Slide.
+//   W = Top, S = Bottom, A = Left, D = Right, F = Front,
+//   R = Slide (RightToLeft), LeftArrow = RightToLeft, RightArrow = LeftToRight.
 //
-// Android builds use the TapNet v13 model (IMU only) together with the FFT peak detector.
+// Android builds use TapNet v13 (IMU) for taps and SlideForest (stereo mic) for slides.
 using System;
 using UnityEngine;
 
@@ -35,17 +45,28 @@ public static class CardboardTap
         Front
     }
 
+    /// <summary>Stereo slide direction classified from the phone's microphones.</summary>
+    public enum SlideDirection
+    {
+        RightToLeft,
+        LeftToRight,
+        Unsure
+    }
+
     /// <summary>Raised on the main thread for every accepted tap.</summary>
     public static event Action<Direction> OnTap;
 
-    /// <summary>Raised on the main thread for every accepted slide (editor only for now).</summary>
+    /// <summary>Raised on the main thread for every accepted slide (any direction).</summary>
     public static event Action OnSlide;
 
+    /// <summary>Raised on the main thread for every accepted slide with its direction.</summary>
+    public static event Action<SlideDirection> OnSlideDirection;
+
     public const string DefaultModelResource = "tapnet_v13";
+    public const string DefaultSlideGeneralResource = "slide_general";
+    public const string DefaultSlideDirectionResource = "slide_direction";
 
     // ---------------------------------------------------------------- tuning
-    // These values can be changed at any time from game code or a debug UI.
-
     static volatile float tapThreshold = 0.8f;
     static volatile float peakThreshold = 350f;
     static volatile float cooldownSeconds = 0.3f;
@@ -59,94 +80,123 @@ public static class CardboardTap
     static double fftTapAreaSumThreshold = 20.0;
     static double fftTapAreaRatioThreshold = 20.0;
 
-    /// <summary>Minimum softmax probability for a tap class to be accepted (0.01–1).</summary>
+    static volatile float slideThreshold = 0.70f;
+    static volatile float slideDirectionThreshold = 0.55f;
+    static volatile float slideCooldownSeconds = 1.6f;
+    static volatile bool invertSlideDirection;
+    static volatile bool slideEnabled = true;
+
     public static float TapThreshold
     {
         get => tapThreshold;
         set => tapThreshold = Mathf.Clamp(value, 0.01f, 1f);
     }
 
-    /// <summary>Derivative detector threshold in m/s³. Only used when <see cref="DetectionMode"/> is Derivative.</summary>
     public static float PeakThreshold
     {
         get => peakThreshold;
         set => peakThreshold = Mathf.Max(1f, value);
     }
 
-    /// <summary>Minimum time between two accepted impacts.</summary>
     public static float CooldownSeconds
     {
         get => cooldownSeconds;
         set => cooldownSeconds = Mathf.Max(0.01f, value);
     }
 
-    /// <summary>How long after the impact the model window ends (the model was trained on 50 ms).</summary>
     public static float PostImpactSeconds
     {
         get => postImpactSeconds;
         set => postImpactSeconds = Mathf.Clamp(value, 0.001f, 0.1f);
     }
 
-    /// <summary>Requested Android sensor rate. The model grid is 400 Hz.</summary>
     public static int SensorRateHz
     {
         get => sensorRateHz;
         set => sensorRateHz = Mathf.Clamp(value, 50, 1000);
     }
 
-    /// <summary>Peak detector implementation used before invoking the model.</summary>
     public static PeakDetectionMode DetectionMode
     {
         get => detectionMode;
         set => detectionMode = value;
     }
 
-    /// <summary>Length of the rolling FFT analysis window, in seconds.</summary>
     public static double FftWindowSeconds
     {
         get => fftWindowSeconds;
         set => fftWindowSeconds = value > 0.0 ? value : 0.1;
     }
 
-    /// <summary>Minimum number of samples required before the FFT detector runs.</summary>
     public static int FftMinSamples
     {
         get => fftMinSamples;
         set => fftMinSamples = Mathf.Max(2, value);
     }
 
-    /// <summary>Highest frequency included in the FFT integration.</summary>
     public static double FftMaxFrequencyHz
     {
         get => fftMaxFrequencyHz;
         set => fftMaxFrequencyHz = value > 0.0 ? value : 200.0;
     }
 
-    /// <summary>Start of the high-frequency band used by the FFT tap test.</summary>
     public static double FftAreaStartHz
     {
         get => fftAreaStartHz;
         set => fftAreaStartHz = Math.Max(0.0, value);
     }
 
-    /// <summary>Minimum high-band FFT area for a tap.</summary>
     public static double FftTapAreaSumThreshold
     {
         get => fftTapAreaSumThreshold;
         set => fftTapAreaSumThreshold = Math.Max(0.0, value);
     }
 
-    /// <summary>Minimum high-band / total FFT area ratio (in percent) for a tap.</summary>
     public static double FftTapAreaRatioThreshold
     {
         get => fftTapAreaRatioThreshold;
         set => fftTapAreaRatioThreshold = Math.Max(0.0, Math.Min(100.0, value));
     }
 
-    /// <summary>Resources name (without extension) of the model loaded on Android.</summary>
-    public static string ModelResourceName { get; set; } = DefaultModelResource;
+    /// <summary>Minimum Stage-1 probability for a slide to trigger (0.05-0.99).</summary>
+    public static float SlideThreshold
+    {
+        get => slideThreshold;
+        set => slideThreshold = Mathf.Clamp(value, 0.05f, 0.99f);
+    }
 
-    /// <summary>When false, sensor samples are ignored and no events are raised.</summary>
+    /// <summary>Minimum Stage-2 probability to report R->L or L->R instead of Unsure (0.50-0.95).</summary>
+    public static float SlideDirectionThreshold
+    {
+        get => slideDirectionThreshold;
+        set => slideDirectionThreshold = Mathf.Clamp(value, 0.50f, 0.95f);
+    }
+
+    /// <summary>Minimum time between accepted slides (seconds).</summary>
+    public static float SlideCooldownSeconds
+    {
+        get => slideCooldownSeconds;
+        set => slideCooldownSeconds = Mathf.Clamp(value, 1.0f, 5.0f);
+    }
+
+    /// <summary>Flip RightToLeft / LeftToRight for devices with reversed stereo mic wiring.</summary>
+    public static bool InvertSlideDirection
+    {
+        get => invertSlideDirection;
+        set => invertSlideDirection = value;
+    }
+
+    /// <summary>Enable or disable audio slide detection independently of IMU taps.</summary>
+    public static bool SlideEnabled
+    {
+        get => slideEnabled;
+        set => slideEnabled = value;
+    }
+
+    public static string ModelResourceName { get; set; } = DefaultModelResource;
+    public static string SlideGeneralResourceName { get; set; } = DefaultSlideGeneralResource;
+    public static string SlideDirectionResourceName { get; set; } = DefaultSlideDirectionResource;
+
     public static bool Enabled
     {
         get => enabled;
@@ -156,22 +206,21 @@ public static class CardboardTap
     // ---------------------------------------------------------------- state
     static volatile bool enabled = true;
     static volatile string status = "Initializing...";
+    static volatile string slideStatus = "Initializing...";
     static volatile bool running;
 
-    /// <summary>Informational text about the current backend and sensor state.</summary>
     public static string Status => status;
-
-    /// <summary>True while the hidden runner is active.</summary>
+    public static string SlideStatus => slideStatus;
     public static bool IsRunning => running;
 
-    /// <summary>Direction of the most recently accepted tap.</summary>
     public static Direction? LastDirection { get; private set; }
-
-    /// <summary>Model confidence of the most recently accepted tap (1 in editor keyboard mode).</summary>
     public static float LastConfidence { get; private set; }
-
-    /// <summary>Number of taps accepted since the runner started.</summary>
     public static int TapCount { get; private set; }
+
+    public static SlideDirection? LastSlideDirection { get; private set; }
+    public static float LastSlideConfidence { get; private set; }
+    public static float LastDirectionConfidence { get; private set; }
+    public static int SlideCount { get; private set; }
 
     // ---------------------------------------------------------------- lifecycle
     internal static CardboardTapRunner Runner { get; private set; }
@@ -179,16 +228,21 @@ public static class CardboardTap
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
     static void ResetStatics()
     {
-        // Also runs when "Enter Play Mode Options" disables domain reload.
         OnTap = null;
         OnSlide = null;
+        OnSlideDirection = null;
         Runner = null;
         running = false;
         enabled = true;
         status = "Initializing...";
+        slideStatus = "Initializing...";
         LastDirection = null;
         LastConfidence = 0f;
         TapCount = 0;
+        LastSlideDirection = null;
+        LastSlideConfidence = 0f;
+        LastDirectionConfidence = 0f;
+        SlideCount = 0;
         ResetToDefaults();
     }
 
@@ -229,18 +283,20 @@ public static class CardboardTap
         FftTapAreaSumThreshold = 20.0;
         FftTapAreaRatioThreshold = 20.0;
         ModelResourceName = DefaultModelResource;
+
+        SlideThreshold = 0.70f;
+        SlideDirectionThreshold = 0.55f;
+        SlideCooldownSeconds = 1.6f;
+        InvertSlideDirection = false;
+        SlideEnabled = true;
+        SlideGeneralResourceName = DefaultSlideGeneralResource;
+        SlideDirectionResourceName = DefaultSlideDirectionResource;
     }
 
     // ---------------------------------------------------------------- internals
-    internal static void SetStatus(string value)
-    {
-        status = value ?? string.Empty;
-    }
-
-    internal static void SetRunning(bool value)
-    {
-        running = value;
-    }
+    internal static void SetStatus(string value) => status = value ?? string.Empty;
+    internal static void SetSlideStatus(string value) => slideStatus = value ?? string.Empty;
+    internal static void SetRunning(bool value) => running = value;
 
     internal static void EmitTap(Direction direction, float confidence)
     {
@@ -260,17 +316,35 @@ public static class CardboardTap
         }
     }
 
-    internal static void EmitSlide()
+    internal static void EmitSlide() => EmitSlide(SlideDirection.RightToLeft, 1f, 1f);
+
+    internal static void EmitSlide(SlideDirection direction, float slideConfidence, float directionConfidence)
     {
-        if (!enabled) return;
+        if (!enabled || !slideEnabled) return;
 
-        var handlers = OnSlide;
-        if (handlers == null) return;
+        LastSlideDirection = direction;
+        LastSlideConfidence = slideConfidence;
+        LastDirectionConfidence = directionConfidence;
+        SlideCount++;
 
-        foreach (Action handler in handlers.GetInvocationList())
+        var simpleHandlers = OnSlide;
+        if (simpleHandlers != null)
         {
-            try { handler(); }
-            catch (Exception exception) { Debug.LogException(exception); }
+            foreach (Action handler in simpleHandlers.GetInvocationList())
+            {
+                try { handler(); }
+                catch (Exception exception) { Debug.LogException(exception); }
+            }
+        }
+
+        var dirHandlers = OnSlideDirection;
+        if (dirHandlers != null)
+        {
+            foreach (Action<SlideDirection> handler in dirHandlers.GetInvocationList())
+            {
+                try { handler(direction); }
+                catch (Exception exception) { Debug.LogException(exception); }
+            }
         }
     }
 }
