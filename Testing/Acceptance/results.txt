@@ -1,0 +1,65 @@
+IMU files : 318 (taps + Slide + Mark/rejects)
+WAV files : 143 (Slide + taps)
+
+============================================================
+1) ALGO (Tap PeakDetector FFT only)
+============================================================
+True \ Pred      Non-Tap         Tap | Recall
+Non-Tap                4         191 | 2.1% (4/195)
+Tap                    4         119 | 96.7% (119/123)
+Overall Acc  : 38.7% (123/318)
+
+Class                TP     TN     FP     FN     Prec   Recall
+Tap                 119      4    191      4    38.4%    96.7%
+Total time   : 4524.91 ms across 318 files (289247 accel samples)
+Latency/file : 14.229 ms | Latency/sample: 15.64 us
+
+============================================================
+2) ALGO + AI (PeakDetector FFT + TapNet v13)
+============================================================
+True \ Pred         none        Left       Right         Top      Bottom       Front | Recall
+none                 148           6           6           7          16          12 | 75.9% (148/195)
+Left                   0          23           0           0           0           0 | 100.0% (23/23)
+Right                  3           0          29           1           0           0 | 87.9% (29/33)
+Top                    4           1           1          18           0           0 | 75.0% (18/24)
+Bottom                 2           0           0           0          19           0 | 90.5% (19/21)
+Front                  0           0           0           0           0          22 | 100.0% (22/22)
+Overall Acc  : 81.4% (259/318)
+
+Class                TP     TN     FP     FN     Prec   Recall
+none                148    114      9     47    94.3%    75.9%
+Left                 23    288      7      0    76.7%   100.0%
+Right                29    278      7      4    80.6%    87.9%
+Top                  18    286      8      6    69.2%    75.0%
+Bottom               19    281     16      2    54.3%    90.5%
+Front                22    284     12      0    64.7%   100.0%
+Total time   : 9427.28 ms across 318 files (342 TapNet windows)
+PeakDetector : 4518.62 ms | TapNet.Forward: 4900.32 ms (14.328 ms/window)
+Latency/file : 29.646 ms
+
+============================================================
+3) ALGO SLIDE (Stage 1: SlideAudioDSP + slide_general)
+============================================================
+True \ Pred    Non-Slide       Slide | Recall
+Non-Slide              0         123 | 0.0% (0/123)
+Slide                  0          20 | 100.0% (20/20)
+Overall Acc  : 14.0% (20/143)
+
+Class                TP     TN     FP     FN     Prec   Recall
+Slide                20      0    123      0    14.0%   100.0%
+Total time   : 11842.53 ms across 143 files (4987 1s windows)
+Latency/file : 82.815 ms | Latency/window: 2.375 ms
+
+============================================================
+4) ALGO SLIDE + AI SLIDE (Stage 1 + Stage 2: slide_direction)
+============================================================
+True \ Pred         None RightToLeft LeftToRight      Unsure | Recall
+Non-Slide              0          55           4          64 | n=123
+Slide                  0           7           2          11 | n=20
+
+Class                TP     TN     FP     FN     Prec   Recall
+Slide (any dir)      20      0    123      0    14.0%   100.0%
+Total time   : 12266.17 ms across 143 files (4987 Stage-1 windows, 146 Stage-2 calls)
+Stage-2 time : 487.77 ms (3.341 ms/call)
+Latency/file : 85.777 ms
+
